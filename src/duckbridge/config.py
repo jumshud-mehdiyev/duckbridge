@@ -22,6 +22,7 @@ type ID = Annotated[str, StringConstraints(pattern=r"^[a-z][a-z0-9_]{0,62}$")]
 type Identifier = Annotated[str, StringConstraints(pattern=r"^[^\x00-\x1f\x7f]+$", min_length=1)]
 type Seconds = Annotated[int, Field(ge=1, le=86400)]
 type Count = Annotated[int, Field(ge=0)]
+type ConnectionLimit = Annotated[int, Field(ge=1, le=8)]
 
 # OIDs for supported PostgreSQL built-in scalar types. Domains and arrays require
 # an explicit projection from a source-owned view using supported types.
@@ -69,13 +70,19 @@ class StrictModel(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
 
+class PostgresExtension(StrictModel):
+    path: Identifier
+    sha256: Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")]
+    allow_unsigned_local_build: bool = False
+
+
 class Workspace(StrictModel):
     path: Identifier
     busy_timeout_ms: Annotated[int, Field(ge=0, le=60000)] = 2000
     threads: Annotated[int, Field(ge=1, le=64)] = 2
     memory_mb: Annotated[int, Field(ge=32)] = 512
     spill_mb: Annotated[int, Field(ge=0)] = 512
-    connection_limit: VersionOne = 1
+    connection_limit: ConnectionLimit = 1
 
 
 class Source(StrictModel):
@@ -86,7 +93,7 @@ class Source(StrictModel):
     statement_timeout_s: Seconds = 30
     idle_timeout_s: Seconds = 60
     extraction_timeout_s: Seconds = 300
-    connection_limit: VersionOne = 1
+    connection_limit: ConnectionLimit = 1
 
 
 class Column(StrictModel):
@@ -100,7 +107,16 @@ class Extract(StrictModel):
     connection: ID
     schema_name: Identifier
     table: Identifier
-    exact_count: bool = False
+    engine: Literal["psycopg", "attach", "postgres_query"] = "psycopg"
+    load_type: Literal["FULL_REFRESH"] = "FULL_REFRESH"
+    strategy: Literal["STANDARD"] = "STANDARD"
+    count_mode: Literal["EXACT", "NONE"] | None = None
+    exact_count: bool | None = None
+    remote_sql: str | None = None
+
+    @property
+    def count_exact(self) -> bool:
+        return self.count_mode == "EXACT" if self.count_mode is not None else bool(self.exact_count)
 
 
 class Rule(StrictModel):
@@ -128,6 +144,7 @@ class Dataset(StrictModel):
 class Config(StrictModel):
     version: VersionOne
     workspace: Workspace
+    postgres_extension: PostgresExtension | None = None
     sources: list[Source] = Field(min_length=1)
     datasets: list[Dataset] = Field(min_length=1)
 
@@ -142,6 +159,8 @@ class Plan:
     queries: dict[tuple[str, str], str]
     config_digest: str
     sql_digest: str
+    postgres_extension: PostgresExtension | None
+    remote_queries: dict[str, str]
 
 
 def quote(name: str) -> str:
@@ -168,7 +187,7 @@ def topological(datasets: dict[str, Dataset]) -> tuple[str, ...]:
 
 
 def read_query(
-    root: Path, filename: str, dependencies: set[str], parser: duckdb.DuckDBPyConnection
+    root: Path, filename: str, dependencies: set[str] | None, parser: duckdb.DuckDBPyConnection
 ) -> str:
     try:
         path = (root / filename).resolve()
@@ -179,6 +198,8 @@ def read_query(
         if len(statements) != 1 or statements[0].type != duckdb.StatementType.SELECT:
             raise ConfigError("SQL must contain one SELECT")
         statement = statements[0].query.strip().removesuffix(";")
+        if dependencies is None:
+            return statement
         names = parser.get_table_names(statement, qualified=True)
         # Qualified names include an optional DuckDB-rendered alias. Keep the
         # qualification check so a published relation cannot bypass its binding.
@@ -256,6 +277,7 @@ def load_config(filename: Path) -> Plan:
     order = topological(datasets)
     queries = {}
     digest = hashlib.sha256()
+    remote_queries = {}
     with duckdb.connect(
         config={
             "enable_external_access": "false",
@@ -274,8 +296,31 @@ def load_config(filename: Path) -> Plan:
                     or dataset.depends_on
                 ):
                     raise ConfigError(f"invalid Raw extraction definition in {key}")
+                spec = dataset.extract
+                source = sources[spec.connection]
+                if spec.count_mode is not None and spec.exact_count is not None:
+                    raise ConfigError(f"choose count_mode or exact_count in {key}")
+                if (spec.engine == "postgres_query") != bool(spec.remote_sql):
+                    raise ConfigError(f"postgres_query requires a remote_sql file in {key}")
+                if spec.engine != "psycopg":
+                    if config.postgres_extension is None:
+                        raise ConfigError(
+                            f"native extraction requires a pinned postgres_extension in {key}"
+                        )
+                    if source.connection_limit > config.workspace.connection_limit:
+                        raise ConfigError(
+                            f"source connection limit exceeds workspace limit in {key}"
+                        )
+                    if spec.count_exact and source.connection_limit != 1:
+                        raise ConfigError(
+                            f"EXACT native extraction requires one source connection in {key}"
+                        )
+                if spec.remote_sql:
+                    remote_queries[key] = read_query(filename.parent, spec.remote_sql, None, parser)
                 projection = [c.source for c in dataset.columns]
                 unique(projection, "Raw projection")
+                if spec.engine != "psycopg":
+                    unique([column.lower() for column in projection], "native Raw projection")
                 pg_names = [dataset.extract.schema_name, dataset.extract.table, *projection]
                 if any(len(name.encode()) > 63 for name in pg_names):
                     raise ConfigError(f"PostgreSQL identifier exceeds 63 bytes in {key}")
@@ -300,7 +345,14 @@ def load_config(filename: Path) -> Plan:
                     )
     for query_key, query in sorted(queries.items()):
         digest.update(repr((query_key, query)).encode())
+    for remote_key, query in sorted(remote_queries.items()):
+        digest.update(repr(("remote", remote_key, query)).encode())
+    extension = config.postgres_extension
     try:
+        if extension:
+            extension = extension.model_copy(
+                update={"path": str((filename.parent / extension.path).resolve())}
+            )
         workspace_path = (filename.parent / config.workspace.path).resolve()
     except (OSError, RuntimeError, ValueError):
         raise ConfigError("workspace path could not be resolved") from None
@@ -313,4 +365,6 @@ def load_config(filename: Path) -> Plan:
         queries,
         hashlib.sha256(content).hexdigest(),
         digest.hexdigest(),
+        extension,
+        remote_queries,
     )

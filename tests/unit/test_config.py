@@ -82,3 +82,34 @@ def test_reject_sql_outside_declared_bindings(example: Path, sql: str) -> None:
     (example.parent / "sql" / "customer_sales.sql").write_text(sql)
     with pytest.raises(ConfigError):
         load_config(example)
+
+
+@pytest.mark.parametrize(
+    ("changes", "match"),
+    [
+        ({"load_type": "INCREMENTAL"}, "schema invalid"),
+        ({"strategy": "STATIC_MUTABLE"}, "schema invalid"),
+        ({"count_mode": "EXACT"}, "choose count_mode or exact_count"),
+        ({"engine": "postgres_query"}, "requires a remote_sql"),
+        ({"engine": "attach"}, "requires a pinned postgres_extension"),
+    ],
+)
+def test_extraction_policy_rejects_unsupported_configurations(
+    example: Path, changes: dict, match: str
+) -> None:
+    config = yaml.safe_load(example.read_text())
+    config["datasets"][0]["extract"].update(changes)
+    example.write_text(yaml.safe_dump(config))
+    with pytest.raises(ConfigError, match=match):
+        load_config(example)
+
+
+def test_native_exact_rejects_multiple_connections(example: Path) -> None:
+    config = yaml.safe_load(example.read_text())
+    config["postgres_extension"] = {"path": "extension.bin", "sha256": "1" * 64}
+    config["workspace"]["connection_limit"] = 2
+    config["sources"][0]["connection_limit"] = 2
+    config["datasets"][0]["extract"]["engine"] = "attach"
+    example.write_text(yaml.safe_dump(config))
+    with pytest.raises(ConfigError, match="EXACT native extraction requires one"):
+        load_config(example)

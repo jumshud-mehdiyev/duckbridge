@@ -45,3 +45,39 @@ with duckdb.connect("state/analytics.duckdb", read_only=True) as db:
     assert db.execute("SELECT count(*) FROM gold.customer_sales").fetchone() == (12,)
 print("Installed-wheel smoke passed")
 PY
+
+if [[ -n ${DUCKBRIDGE_TEST_POSTGRES_EXTENSION:-} ]]; then
+    runtime/bin/python - <<'PY'
+import hashlib
+import os
+from pathlib import Path
+
+import yaml
+
+path = Path("config.yaml")
+config = yaml.safe_load(path.read_text())
+extension = Path(os.environ["DUCKBRIDGE_TEST_POSTGRES_EXTENSION"]).resolve()
+with extension.open("rb") as stream:
+    digest = hashlib.file_digest(stream, "sha256").hexdigest()
+config["postgres_extension"] = {
+    "path": str(extension), "sha256": digest, "allow_unsigned_local_build": True,
+}
+config["datasets"][0]["extract"]["engine"] = "attach"
+config["datasets"][1]["extract"].update(
+    engine="postgres_query", remote_sql="sql/products_remote.sql",
+)
+Path("sql/products_remote.sql").write_text("SELECT id, name, price FROM synthetic.products")
+path.write_text(yaml.safe_dump(config))
+PY
+    "${cli[@]}" config validate
+    "${cli[@]}" run
+    runtime/bin/python - <<'PY'
+import duckdb
+
+with duckdb.connect("state/analytics.duckdb", read_only=True) as db:
+    assert db.execute("SELECT count(*) FROM raw.customers").fetchone() == (12,)
+    assert db.execute("SELECT count(*) FROM raw.products").fetchone() == (8,)
+    assert db.execute("SELECT count(*) FROM gold.customer_sales").fetchone() == (12,)
+print("Installed-wheel native extraction smoke passed")
+PY
+fi

@@ -3,6 +3,8 @@ from __future__ import annotations
 import time
 from collections.abc import Callable
 from datetime import UTC, datetime
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from uuid import uuid4
 
 import duckdb
@@ -10,7 +12,8 @@ import psycopg
 
 from .config import Dataset, Plan, Rule, quote
 from .extract import extract
-from .storage import RunError, current_catalog, initialize, writer
+from .native_extract import extract_native, literal, prepare_extension
+from .storage import RunError, current_catalog, initialize, seal, writer
 
 
 def scalar(db: duckdb.DuckDBPyConnection, query: str) -> int:
@@ -96,10 +99,47 @@ def diagnostic(exc: Exception, phase: str) -> str:
     return f"{phase}_failed"
 
 
+def preload_native(
+    db: duckdb.DuckDBPyConnection,
+    plan: Plan,
+    key: str,
+    stage: str,
+) -> tuple[int, int | None]:
+    dataset = plan.datasets[key]
+    spec = dataset.extract
+    extension = plan.postgres_extension
+    assert spec is not None and extension is not None
+    with TemporaryDirectory(prefix="duckbridge-native-") as scratch:
+        directory = Path(scratch)
+        extension_path = prepare_extension(extension, directory)
+        artifact = directory / "candidate.duckdb"
+        counts = extract_native(
+            artifact,
+            extension_path,
+            extension,
+            plan.workspace,
+            dataset,
+            plan.sources[spec.connection],
+            plan.remote_queries.get(key),
+        )
+        alias = f"native_{uuid4().hex}"
+        db.execute(f"ATTACH {literal(str(artifact))} AS {alias} (READ_ONLY)")
+        try:
+            db.execute(f"CREATE TEMP TABLE {stage} AS FROM {alias}.main.{quote(key)}")
+        finally:
+            db.execute(f"DETACH {alias}")
+    return counts
+
+
 def run(plan: Plan, *, before_commit: Callable[[], None] | None = None) -> str:
     run_id = uuid4().hex
     started = time.monotonic()
-    with writer(plan) as db:
+    native = {
+        key
+        for key, dataset in plan.datasets.items()
+        if dataset.extract is not None and dataset.extract.engine != "psycopg"
+    }
+    with writer(plan, native_import=bool(native)) as db:
         initialize(db)
         catalog = current_catalog(db)
         db.execute(
@@ -119,28 +159,44 @@ def run(plan: Plan, *, before_commit: Callable[[], None] | None = None) -> str:
         )
         dataset_metrics: list[tuple] = []
         rule_metrics: list[tuple] = []
-        stages = {}
+        stages = {
+            key: f'temp.main."stage_{run_id}_{index}"' for index, key in enumerate(plan.order)
+        }
+        native_counts = {}
+        native_duration = {}
         current = None
         phase = "staging"
-        db.begin()
+        transaction_started = False
         try:
-            for index, current in enumerate(plan.order):
+            for current in plan.order:
+                if current in native:
+                    phase = "extraction"
+                    native_started = time.monotonic()
+                    native_counts[current] = preload_native(db, plan, current, stages[current])
+                    native_duration[current] = time.monotonic() - native_started
+            if native:
+                seal(db)
+            db.begin()
+            transaction_started = True
+            for current in plan.order:
                 dataset_started = time.monotonic()
                 dataset = plan.datasets[current]
-                stage = f'temp.main."stage_{run_id}_{index}"'
-                stages[current] = stage
-                fields = ", ".join(f"{quote(c.target)} {c.type}" for c in dataset.columns)
-                phase = "staging"
-                db.execute(f"CREATE TEMP TABLE {stage} ({fields})")
+                stage = stages[current]
                 streamed = source_count = None
-                if dataset.extract:
-                    phase = "extraction"
-                    streamed, source_count = extract(
-                        db, stage, dataset, plan.sources[dataset.extract.connection]
-                    )
+                if current in native:
+                    streamed, source_count = native_counts[current]
                 else:
-                    phase = "transformation"
-                    transform(db, stage, dataset, stages, plan.queries[current, ""])
+                    fields = ", ".join(f"{quote(c.target)} {c.type}" for c in dataset.columns)
+                    phase = "staging"
+                    db.execute(f"CREATE TEMP TABLE {stage} ({fields})")
+                    if dataset.extract:
+                        phase = "extraction"
+                        streamed, source_count = extract(
+                            db, stage, dataset, plan.sources[dataset.extract.connection]
+                        )
+                    else:
+                        phase = "transformation"
+                        transform(db, stage, dataset, stages, plan.queries[current, ""])
                 phase = "quality"
                 rows = scalar(db, f"SELECT count(*) FROM {stage}")
                 dataset_metrics.append(
@@ -152,7 +208,10 @@ def run(plan: Plan, *, before_commit: Callable[[], None] | None = None) -> str:
                         rows,
                         streamed,
                         source_count,
-                        round((time.monotonic() - dataset_started) * 1000),
+                        round(
+                            (time.monotonic() - dataset_started + native_duration.get(current, 0))
+                            * 1000
+                        ),
                     )
                 )
                 if streamed is not None:
@@ -207,9 +266,10 @@ def run(plan: Plan, *, before_commit: Callable[[], None] | None = None) -> str:
             if before_commit is not None:
                 phase = "pre_commit"
                 before_commit()
-        except Exception as exc:
-            db.rollback()
-            code = diagnostic(exc, phase)
+        except (Exception, KeyboardInterrupt) as exc:
+            if transaction_started:
+                db.rollback()
+            code = "run_cancelled" if isinstance(exc, KeyboardInterrupt) else diagnostic(exc, phase)
             db.begin()
             try:
                 record_metrics(db, catalog, dataset_metrics, rule_metrics)
@@ -229,6 +289,8 @@ def run(plan: Plan, *, before_commit: Callable[[], None] | None = None) -> str:
                 db.commit()
             except BaseException:
                 db.rollback()
+                raise
+            if isinstance(exc, KeyboardInterrupt):
                 raise
             raise RunError(code) from None
         # If commit acknowledgment is ambiguous, leave the durable status authoritative.

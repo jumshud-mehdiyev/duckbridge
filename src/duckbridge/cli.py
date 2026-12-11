@@ -57,6 +57,9 @@ def main(argv: list[str] | None = None) -> int:
             emit(status="succeeded", run_id=run(plan))
         else:
             emit(runs=history(plan, args.limit))
+    except KeyboardInterrupt:
+        emit(status="cancelled", diagnostic="run_cancelled")
+        return 130
     except ConfigError as exc:
         emit(status="invalid_config", diagnostic=str(exc))
         return 2

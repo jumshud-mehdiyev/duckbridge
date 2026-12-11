@@ -67,7 +67,7 @@ def extract(
                 ):
                     raise RunError("source_type_mismatch")
         source_count = None
-        if spec.exact_count:
+        if spec.count_exact:
             apply_budget()
             count = conn.execute(sql.SQL("SELECT count(*) FROM {}").format(relation)).fetchone()
             assert count is not None

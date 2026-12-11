@@ -291,3 +291,292 @@ def test_workspace_filename_can_match_a_schema(example: Path, filename: str) -> 
     with duckdb.connect(str(plan.path), read_only=True) as db:
         catalog = Path(filename).stem
         assert db.execute(f'SELECT count(*) FROM "{catalog}".raw.customers').fetchone() == (12,)
+
+
+@pytest.fixture
+def local_native_extension() -> dict:
+    path = os.getenv("DUCKBRIDGE_TEST_POSTGRES_EXTENSION")
+    if not path:
+        pytest.skip("set DUCKBRIDGE_TEST_POSTGRES_EXTENSION to test the native opt-in")
+    from hashlib import file_digest
+
+    with Path(path).open("rb") as binary:
+        digest = file_digest(binary, "sha256").hexdigest()
+    return {"path": path, "sha256": digest, "allow_unsigned_local_build": True}
+
+
+def native_example(
+    example: Path, extension: dict, engine: str, *, source_settings: dict | None = None
+) -> dict:
+    import yaml
+
+    config = yaml.safe_load(example.read_text())
+    config["postgres_extension"] = extension
+    config["sources"][0].update(source_settings or {})
+    customers = config["datasets"][0]["extract"]
+    customers.update(
+        engine=engine, count_mode="EXACT", strategy="STANDARD", load_type="FULL_REFRESH"
+    )
+    customers.pop("exact_count", None)
+    if engine == "postgres_query":
+        customers["remote_sql"] = "sql/customers_remote.sql"
+        (example.parent / customers["remote_sql"]).write_text(
+            "SELECT id, name FROM synthetic.customers WHERE id > 0"
+        )
+    example.write_text(yaml.safe_dump(config))
+    return config
+
+
+@pytest.mark.parametrize("engine", ["attach", "postgres_query"])
+def test_native_matches_psycopg_and_preserves_previous_publication(
+    example: Path, local_native_extension: dict, engine: str
+) -> None:
+    run(load_config(example))
+    baseline, _ = snapshot(example)
+    config = native_example(example, local_native_extension, engine)
+    config["datasets"][1]["extract"]["engine"] = "attach"
+    import yaml
+
+    example.write_text(yaml.safe_dump(config))
+    plan = load_config(example)
+    native_run = run(plan)
+    assert snapshot(example)[0] == baseline
+    latest = history(plan, 1)[0]
+    assert latest["run_id"] == native_run
+    assert all(
+        row["source_count"] == row["row_count"]
+        for row in latest["datasets"]
+        if row["layer"] == "raw"
+    )
+    before = snapshot(example)
+
+    def before_commit() -> None:
+        raise RuntimeError("injected before commit")
+
+    with pytest.raises(RunError, match="pre_commit_failed"):
+        run(plan, before_commit=before_commit)
+    assert snapshot(example) == before
+
+    config["datasets"][0]["extract"]["count_mode"] = "NONE"
+    example.write_text(yaml.safe_dump(config))
+    plan = load_config(example)
+    run(plan)
+    assert snapshot(example)[0] == baseline
+    stats = next(d for d in history(plan, 1)[0]["datasets"] if d["dataset_id"] == "raw_customers")
+    assert stats["source_count"] is None
+
+
+def test_native_rejects_artifact_digest_and_unsigned_default(
+    example: Path, local_native_extension: dict
+) -> None:
+    native_example(example, {**local_native_extension, "sha256": "0" * 64}, "attach")
+    with pytest.raises(RunError, match="postgres_extension_digest_mismatch"):
+        run(load_config(example))
+    native_example(
+        example, {**local_native_extension, "allow_unsigned_local_build": False}, "attach"
+    )
+    with pytest.raises(RunError, match="postgres_extension_load_failed"):
+        run(load_config(example))
+
+
+def test_transform_cannot_read_native_attachment_or_external_files(
+    example: Path, local_native_extension: dict
+) -> None:
+    native_example(example, local_native_extension, "attach")
+    plan = load_config(example)
+    # Pass a trusted internally constructed Plan directly to exercise the execution
+    # boundary independently of the SQL parser's declared-relation checks.
+    plan.queries["silver_order_items", ""] = (
+        "SELECT * FROM read_csv_auto('/proc/self/environ') CROSS JOIN raw_order_items"
+    )
+    with pytest.raises(RunError, match="transformation_failed"):
+        run(plan)
+
+
+@pytest.mark.parametrize(
+    ("settings", "error"),
+    [
+        ({"statement_timeout_s": 1, "extraction_timeout_s": 15}, "source_statement_timeout"),
+        (
+            {"statement_timeout_s": 15, "connect_timeout_s": 2, "extraction_timeout_s": 2},
+            "source_elapsed_timeout",
+        ),
+    ],
+)
+def test_native_timeout_releases_backend_and_keeps_publication(
+    example: Path,
+    local_native_extension: dict,
+    synthetic_postgres: str,
+    monkeypatch: pytest.MonkeyPatch,
+    settings: dict,
+    error: str,
+) -> None:
+    import time
+
+    run(load_config(example))
+    before = snapshot(example)
+    monkeypatch.setenv(
+        "DUCKBRIDGE_SYNTHETIC_DSN",
+        psycopg.conninfo.make_conninfo(
+            synthetic_postgres, application_name="duckbridge_timeout_probe"
+        ),
+    )
+    native_example(example, local_native_extension, "postgres_query", source_settings=settings)
+    (example.parent / "sql/customers_remote.sql").write_text(
+        "SELECT id, name FROM synthetic.customers CROSS JOIN pg_sleep(12)"
+    )
+    with pytest.raises(RunError, match=error):
+        run(load_config(example))
+    assert snapshot(example) == before
+    with psycopg.connect(synthetic_postgres, autocommit=True) as conn:
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            if conn.execute("""
+                SELECT count(*) FROM pg_stat_activity WHERE application_name = 'duckbridge_timeout_probe'
+                """).fetchone() == (0,):
+                break
+            time.sleep(0.05)
+        else:
+            pytest.fail("native timeout left a PostgreSQL connection active")
+    (example.parent / "sql/customers_remote.sql").write_text(
+        "SELECT id, name FROM synthetic.does_not_exist"
+    )
+    with pytest.raises(RunError, match="native_source_error"):
+        run(load_config(example))
+    assert snapshot(example) == before
+
+
+def await_backend(dsn: str, application: str, *, wait_event: str | None = None) -> None:
+    import time
+
+    deadline = time.monotonic() + 8
+    with psycopg.connect(dsn, autocommit=True) as connection:
+        while time.monotonic() < deadline:
+            observed = connection.execute(
+                """
+                SELECT wait_event FROM pg_stat_activity
+                WHERE application_name = %s AND state = 'active'
+                """,
+                [application],
+            ).fetchall()
+            if observed and (wait_event is None or (wait_event,) in observed):
+                return
+            time.sleep(0.05)
+    pytest.fail("native test backend did not reach the expected state")
+
+
+@pytest.mark.parametrize("signal_name", ["SIGINT", "SIGKILL"])
+def test_interrupted_native_run_releases_source_and_preserves_publication(
+    example: Path,
+    local_native_extension: dict,
+    synthetic_postgres: str,
+    monkeypatch: pytest.MonkeyPatch,
+    signal_name: str,
+) -> None:
+    import signal
+
+    run(load_config(example))
+    previous = snapshot(example)
+    tag = "duckbridge_cancel_probe"
+    monkeypatch.setenv(
+        "DUCKBRIDGE_SYNTHETIC_DSN",
+        psycopg.conninfo.make_conninfo(synthetic_postgres, application_name=tag),
+    )
+    native_example(example, local_native_extension, "postgres_query")
+    (example.parent / "sql/customers_remote.sql").write_text(
+        "SELECT id, name FROM synthetic.customers CROSS JOIN pg_sleep(15)"
+    )
+    with subprocess.Popen(
+        [sys.executable, "-m", "duckbridge.cli", "--config", str(example), "run"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    ) as child:
+        try:
+            await_backend(synthetic_postgres, tag, wait_event="PgSleep")
+            termination = signal.Signals[signal_name]
+            child.send_signal(termination)
+            stdout, stderr = child.communicate(timeout=10)
+            if signal_name == "SIGINT":
+                assert child.returncode == 130, (stdout, stderr)
+                assert json.loads(stdout)["diagnostic"] == "run_cancelled"
+            else:
+                assert child.returncode == -termination, (stdout, stderr)
+                assert cli(example, "init").returncode == 0
+                assert history(load_config(example), 1)[0]["status"] == "abandoned"
+        finally:
+            if child.poll() is None:
+                child.kill()
+                child.communicate(timeout=5)
+    assert snapshot(example) == previous
+    with psycopg.connect(synthetic_postgres, autocommit=True) as connection:
+        import time
+
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            if connection.execute(
+                "SELECT count(*) FROM pg_stat_activity WHERE application_name = %s", [tag]
+            ).fetchone() == (0,):
+                break
+            time.sleep(0.05)
+        else:
+            pytest.fail("interrupt left a native PostgreSQL connection active")
+
+
+def test_native_exact_count_shares_snapshot_with_scan(
+    example: Path,
+    local_native_extension: dict,
+    synthetic_postgres: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import yaml
+
+    password = os.getenv("DUCKBRIDGE_ADMIN_PASSWORD")
+    if not password:
+        pytest.skip("the exact snapshot probe requires the isolated Compose owner")
+    admin_dsn = psycopg.conninfo.make_conninfo(
+        synthetic_postgres, user="postgres", password=password
+    )
+    tag = "duckbridge_snapshot_probe"
+    monkeypatch.setenv(
+        "DUCKBRIDGE_SYNTHETIC_DSN",
+        psycopg.conninfo.make_conninfo(synthetic_postgres, application_name=tag),
+    )
+    config = native_example(example, local_native_extension, "postgres_query")
+    config["datasets"] = config["datasets"][:1]
+    example.write_text(yaml.safe_dump(config))
+    (example.parent / "sql/customers_remote.sql").write_text("""
+        SELECT id, name FROM synthetic.snapshot_probe
+        CROSS JOIN pg_advisory_xact_lock(96325)
+        """)
+    with psycopg.connect(admin_dsn, autocommit=True) as admin:
+        admin.execute("CREATE TABLE synthetic.snapshot_probe AS SELECT * FROM synthetic.customers")
+        try:
+            admin.execute("GRANT SELECT ON synthetic.snapshot_probe TO duckbridge_reader")
+            admin.execute("SELECT pg_advisory_lock(96325)")
+            with subprocess.Popen(
+                [sys.executable, "-m", "duckbridge.cli", "--config", str(example), "run"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            ) as child:
+                try:
+                    await_backend(synthetic_postgres, tag, wait_event="advisory")
+                    admin.execute(
+                        "INSERT INTO synthetic.snapshot_probe VALUES (99, 'arrived later')"
+                    )
+                    admin.execute("SELECT pg_advisory_unlock(96325)")
+                    stdout, stderr = child.communicate(timeout=10)
+                    assert child.returncode == 0, (stdout, stderr)
+                finally:
+                    if child.poll() is None:
+                        child.kill()
+                        child.communicate(timeout=5)
+            result = history(load_config(example), 1)[0]["datasets"][0]
+            assert result["source_count"] == result["row_count"] == 12
+            assert admin.execute("SELECT count(*) FROM synthetic.snapshot_probe").fetchone() == (
+                13,
+            )
+        finally:
+            admin.execute("SELECT pg_advisory_unlock_all()")
+            admin.execute("DROP TABLE synthetic.snapshot_probe")

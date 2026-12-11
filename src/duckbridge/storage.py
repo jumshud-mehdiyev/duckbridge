@@ -24,7 +24,7 @@ class RunError(Exception):
 
 
 @contextmanager
-def writer(plan: Plan) -> Iterator[duckdb.DuckDBPyConnection]:
+def writer(plan: Plan, *, native_import: bool = False) -> Iterator[duckdb.DuckDBPyConnection]:
     plan.path.parent.mkdir(parents=True, exist_ok=True)
     lock_path = plan.path.with_name(f"{plan.path.name}.lock")
     with lock_path.open("ab") as lock:
@@ -36,7 +36,7 @@ def writer(plan: Plan) -> Iterator[duckdb.DuckDBPyConnection]:
             "threads": str(plan.workspace.threads),
             "memory_limit": f"{plan.workspace.memory_mb}MiB",
             "max_temp_directory_size": f"{plan.workspace.spill_mb}MiB",
-            "enable_external_access": "false",
+            "enable_external_access": "true" if native_import else "false",
             "autoinstall_known_extensions": "false",
             "autoload_known_extensions": "false",
         }
@@ -61,8 +61,14 @@ def writer(plan: Plan) -> Iterator[duckdb.DuckDBPyConnection]:
                 retries += 1
         with db:
             db.execute("SET TimeZone = 'UTC'")
-            db.execute("SET lock_configuration = true")
+            if not native_import:
+                seal(db)
             yield db
+
+
+def seal(db: duckdb.DuckDBPyConnection) -> None:
+    db.execute("SET enable_external_access = false")
+    db.execute("SET lock_configuration = true")
 
 
 def current_catalog(db: duckdb.DuckDBPyConnection) -> str:

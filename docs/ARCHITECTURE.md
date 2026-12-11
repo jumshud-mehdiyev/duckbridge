@@ -60,6 +60,14 @@ Use strict YAML parsing and typed validation. Reject unknown fields, duplicate I
 - Raw preserves source names/types where supported and carries provenance. A keyed incremental merge updates a current raw relation. Silver standardizes names, types, keys and business rules. Gold exposes tested analytical contracts. Start with deterministic Silver and Gold rebuilds, then add incremental transformations after correctness and workload evidence.
 - Treat source counts as opt-in promotion checks on large sources. Count extracted rows while streaming and reconcile against staging, rejected rows, and publish totals. Use targeted exact counts or tolerances when configured. For different source snapshots, record each extraction time and allow freshness/skew quality rules.
 
+### Phase 1 native extraction qualification
+
+YAML v1 models engine, load type and strategy independently. `FULL_REFRESH` with `STANDARD` supports the existing psycopg extractor, native read-only ATTACH plus CTAS, and reviewed explicit `postgres_query` SELECTs. Native paths are explicit opt-ins. The PostgreSQL extension must match DuckDB 2.0.1 and pass the configured digest check. Signed distribution is still an open deployment gate. Test builds use the pinned upstream extension in an isolated worker with unsigned loading allowed specifically for the verified local artifact.
+
+The writer acquires the usual lock first and prepares native Raw candidates in a subprocess before running configured transformation and quality SQL. The worker loads the extension, attaches with PostgreSQL read-only REPEATABLE READ, and closes after writing a native scratch database. The writer imports using generated SQL, detaches the scratch catalog, and disables external access and locks configuration before evaluating configured SQL. No PostgreSQL extension or source catalog is loaded into the transformation connection. All final tables and successful run metadata use the original single DuckDB publication transaction.
+
+EXACT uses a single native source connection, disables CTID parallel scanning, checks the remote read-only REPEATABLE READ state, and executes count and scan in one explicit transaction. An integration probe inserts a source row while the count is blocked and verifies the later scan still observes the count snapshot. NONE omits the independent count and still reconciles native worker rows against imported staging rows. A subprocess deadline, PostgreSQL connection/statement/idle timeouts, and client-disconnect checks bound native failures. Ordinary cancellation or failure removes scratch files. A hard process kill can leave scratch files for operator cleanup; DuckDB publication recovery remains independent of them. Memory and spill limits are per engine connection and do not cap aggregate process RSS or the size of native candidate files.
+
 ## Execution and publication
 
 ~~~mermaid
