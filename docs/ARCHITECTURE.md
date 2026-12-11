@@ -64,6 +64,10 @@ One PostgreSQL schema stores source and dataset revisions, named pipelines, orde
 - Raw preserves source names/types where supported and carries provenance. A keyed incremental merge updates a current raw relation. Silver standardizes names, types, keys and business rules. Gold exposes tested analytical contracts. Start with deterministic Silver and Gold rebuilds, then add incremental transformations after correctness and workload evidence.
 - Treat source counts as opt-in promotion checks on large sources. Count extracted rows while streaming and reconcile against staging, rejected rows, and publish totals. Use targeted exact counts or tolerances when configured. For different source snapshots, record each extraction time and allow freshness/skew quality rules.
 
+### Implemented advanced strategies
+
+Psycopg change extractors stage a bounded source snapshot and apply key-based changes to the native Raw table inside the publication transaction. Incremental cutoffs and static promotion boundaries stay in the same DuckDB commit as downstream tables and receipts. DATE_BATCH adds a validated row-local projection over one dependency and records half-open batch progress with publication. See the [strategy contracts and recovery workflow](STRATEGIES.md).
+
 ### Phase 1 native extraction qualification
 
 YAML v1 models engine, load type and strategy independently. `FULL_REFRESH` with `STANDARD` supports the existing psycopg extractor, native read-only ATTACH plus CTAS, and reviewed explicit `postgres_query` SELECTs. Native paths are explicit opt-ins. The PostgreSQL extension must match DuckDB 2.0.1 and pass the configured digest check. Signed distribution is still an open deployment gate. Test builds use the pinned upstream extension in an isolated worker with unsigned loading allowed specifically for the verified local artifact.

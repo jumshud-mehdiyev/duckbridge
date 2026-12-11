@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import re
 from dataclasses import dataclass
+from datetime import datetime
 from graphlib import CycleError, TopologicalSorter
 from pathlib import Path
 from typing import Annotated, Literal
@@ -16,6 +17,7 @@ from pydantic import (
     Field,
     StringConstraints,
     ValidationError,
+    field_validator,
 )
 
 type ID = Annotated[str, StringConstraints(pattern=r"^[a-z][a-z0-9_]{0,62}$")]
@@ -103,16 +105,58 @@ class Column(StrictModel):
     nullable: bool = True
 
 
+class ChangeWindow(StrictModel):
+    keys: list[Identifier] = Field(min_length=1)
+    start_at: str
+    lookback_days: Annotated[int, Field(ge=0, le=3650)] = 0
+
+    @field_validator("start_at")
+    @classmethod
+    def zoned_start(cls, value: str) -> str:
+        parsed = datetime.fromisoformat(value)
+        if parsed.utcoffset() is None:
+            raise ValueError("start_at needs an explicit time zone")
+        return value
+
+
+class Incremental(ChangeWindow):
+    deletes: Literal["ignore"] = "ignore"
+    watermark: Identifier
+    mode: Literal["append", "upsert"] = "upsert"
+    max_window_days: Annotated[int, Field(ge=1, le=3650)] | None = None
+
+
+class StaticMutable(ChangeWindow):
+    partition_column: Identifier
+    mutable_days: Annotated[int, Field(ge=1, le=3650)]
+    empty_mutable: Literal["error", "allow"] = "error"
+
+
+class DateBatch(StrictModel):
+    relation: ID
+    date_column: Identifier
+    batch_days: Annotated[int, Field(ge=1, le=3650)]
+    max_batches: Annotated[int, Field(ge=1, le=10000)] = 1000
+    null_dates: Literal["error", "include", "skip"] = "error"
+    empty: Literal["allow", "error"] = "allow"
+
+
 class Extract(StrictModel):
     connection: ID
     schema_name: Identifier
     table: Identifier
     engine: Literal["psycopg", "attach", "postgres_query"] = "psycopg"
-    load_type: Literal["FULL_REFRESH"] = "FULL_REFRESH"
-    strategy: Literal["STANDARD"] = "STANDARD"
+    load_type: Literal["FULL_REFRESH", "INCREMENTAL"] = "FULL_REFRESH"
+    strategy: Literal["STANDARD", "STATIC_MUTABLE"] = "STANDARD"
     count_mode: Literal["EXACT", "NONE"] | None = None
     exact_count: bool | None = None
     remote_sql: str | None = None
+    incremental: Incremental | None = None
+    static_mutable: StaticMutable | None = None
+
+    @property
+    def changes(self) -> Incremental | StaticMutable | None:
+        return self.incremental or self.static_mutable
 
     @property
     def count_exact(self) -> bool:
@@ -139,6 +183,8 @@ class Dataset(StrictModel):
     columns: list[Column] = Field(min_length=1)
     rules: list[Rule] = Field(default_factory=list)
     contract_version: VersionOne = 1
+    transform_strategy: Literal["STANDARD", "DATE_BATCH"] = "STANDARD"
+    date_batch: DateBatch | None = None
 
 
 class Config(StrictModel):
@@ -186,12 +232,49 @@ def topological(datasets: dict[str, Dataset]) -> tuple[str, ...]:
     return tuple(order)
 
 
+BATCH_FILTER = "{{batch_filter}}"
+# A single input and identifier-only projection give UNION ALL equivalence by
+# construction. More expressive SQL stays in STANDARD until explicitly supported.
+BATCH_COLUMN = r"[a-z_][a-z_0-9]*(?:\s+AS\s+[a-z_][a-z_0-9]*)?"
+BATCH_SELECT = re.compile(
+    rf"SELECT\s+{BATCH_COLUMN}(?:\s*,\s*{BATCH_COLUMN})*\s+FROM\s+"
+    r"([a-z][a-z_0-9]*)\s+WHERE\s+\{\{batch_filter\}\}",
+    re.IGNORECASE | re.ASCII,
+)
+
+
+def validate_extract(dataset: Dataset) -> None:
+    spec = dataset.extract
+    assert spec is not None
+    incremental = spec.load_type == "INCREMENTAL"
+    static = spec.strategy == "STATIC_MUTABLE"
+    if (
+        (incremental and static)
+        or incremental != (spec.incremental is not None)
+        or static != (spec.static_mutable is not None)
+    ):
+        raise ConfigError(f"invalid change strategy settings in {dataset.id}")
+    if changes := spec.changes:
+        if spec.engine != "psycopg":
+            raise ConfigError(f"change strategies require the psycopg engine in {dataset.id}")
+        unique(changes.keys, "change key")
+        columns = {col.target: col for col in dataset.columns}
+        tick = changes.watermark if isinstance(changes, Incremental) else changes.partition_column
+        if tick not in columns or columns[tick].type != "TIMESTAMPTZ" or columns[tick].nullable:
+            raise ConfigError(f"change timestamp must map to non-null TIMESTAMPTZ in {dataset.id}")
+        if any(key not in columns or columns[key].nullable for key in changes.keys):
+            raise ConfigError(f"change keys must map to non-null columns in {dataset.id}")
+        if tick in changes.keys:
+            raise ConfigError(f"change timestamp cannot be part of the key in {dataset.id}")
+
+
 def read_query(
     root: Path,
     filename: str,
     dependencies: set[str] | None,
     parser: duckdb.DuckDBPyConnection,
     assets: dict[str, str] | None = None,
+    batch_relation: str | None = None,
 ) -> str:
     try:
         relative = Path(filename)
@@ -208,6 +291,14 @@ def read_query(
             query = assets[filename]
         else:
             raise ConfigError("SQL asset is missing from the stored revision")
+        if batch_relation is not None:
+            template = query.strip().removesuffix(";").rstrip()
+            match = BATCH_SELECT.fullmatch(template)
+            if match is None or match[1] != batch_relation:
+                raise ConfigError(
+                    "DATE_BATCH requires a projection from its relation and one batch filter"
+                )
+            query = template.replace(BATCH_FILTER, "TRUE")
         statements = parser.extract_statements(query)
         if len(statements) != 1 or statements[0].type != duckdb.StatementType.SELECT:
             raise ConfigError("SQL must contain one SELECT")
@@ -223,7 +314,7 @@ def read_query(
         relations = {binding[1].strip('"') for binding in bindings if binding}
         if any(binding is None for binding in bindings) or relations != dependencies:
             raise ConfigError("SQL relation references must match declared dependencies")
-        return statement
+        return template if batch_relation is not None else statement
     except (OSError, ValueError, RuntimeError, duckdb.Error):
         raise ConfigError("SQL input could not be read or parsed") from None
 
@@ -313,14 +404,18 @@ def compile_config(
     ) as parser:
         for key in order:
             dataset = datasets[key]
+            if (dataset.transform_strategy == "DATE_BATCH") != (dataset.date_batch is not None):
+                raise ConfigError(f"invalid DATE_BATCH settings in {key}")
             if dataset.layer == "raw":
                 if (
                     not dataset.extract
                     or dataset.extract.connection not in sources
                     or dataset.sql is not None
                     or dataset.depends_on
+                    or dataset.date_batch is not None
                 ):
                     raise ConfigError(f"invalid Raw extraction definition in {key}")
+                validate_extract(dataset)
                 spec = dataset.extract
                 source = sources[spec.connection]
                 if spec.count_mode is not None and spec.exact_count is not None:
@@ -360,8 +455,22 @@ def compile_config(
                     )
                 ):
                     raise ConfigError(f"invalid transformation definition in {key}")
+                batch = dataset.date_batch
+                if batch is not None:
+                    if dataset.depends_on != [batch.relation]:
+                        raise ConfigError(
+                            f"DATE_BATCH requires exactly its declared relation in {key}"
+                        )
+                    columns = {col.target: col.type for col in datasets[batch.relation].columns}
+                    if columns.get(batch.date_column) not in {"DATE", "TIMESTAMP", "TIMESTAMPTZ"}:
+                        raise ConfigError(f"invalid DATE_BATCH date column in {key}")
                 queries[key, ""] = read_query(
-                    root, dataset.sql, set(dataset.depends_on), parser, assets
+                    root,
+                    dataset.sql,
+                    set(dataset.depends_on),
+                    parser,
+                    assets,
+                    batch.relation if batch is not None else None,
                 )
             for rule in dataset.rules:
                 if rule.sql is not None:

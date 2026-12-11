@@ -57,6 +57,10 @@ Quality rule IDs are unique within each dataset:
 
 Use `duckbridge metadata` to initialize a PostgreSQL catalog, import and activate an immutable revision, preview the plan, run a pipeline by idempotency key, and reconcile a lost acknowledgment. Standalone YAML remains available. DuckDB records the publication receipt atomically with its tables, and PostgreSQL mirrors the receipt and step outcomes afterward. See the [metadata setup and recovery guide](docs/METADATA.md).
 
+## Advanced strategies
+
+Opt in to bounded INCREMENTAL upsert or append, STATIC_MUTABLE extraction, and DATE_BATCH transformation. Change extraction uses psycopg for the qualified snapshot and checkpoint path. See the [strategy contracts, examples, and recovery guide](docs/STRATEGIES.md).
+
 ## Native extraction opt-in
 
 For STANDARD full refresh, `attach` uses a read-only PostgreSQL attachment and native CTAS. It is the preferred native profile. YAML v1 without an engine continues to use `psycopg`. Choose `postgres_query` for a reviewed remote SELECT and provide its relative `remote_sql` file. The runner projects the configured source columns from that query. EXACT wraps the same query to count rows in the same transaction, so use a deterministic SELECT with the required column aliases.

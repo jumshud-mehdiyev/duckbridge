@@ -9,7 +9,7 @@ import duckdb
 
 from .config import Plan, quote
 
-CATALOG_VERSION = 2
+CATALOG_VERSION = 3
 
 
 class BusyError(Exception):
@@ -88,7 +88,7 @@ def initialize(db: duckdb.DuckDBPyConnection) -> None:
         versions = db.execute(f"SELECT version FROM {catalog}.ops.catalog").fetchall()
         if not versions:
             db.execute(f"INSERT INTO {catalog}.ops.catalog VALUES (?)", [CATALOG_VERSION])
-        elif versions == [(1,)]:
+        elif versions in ([(1,)], [(2,)]):
             db.execute(f"UPDATE {catalog}.ops.catalog SET version = ?", [CATALOG_VERSION])
         elif versions != [(CATALOG_VERSION,)]:
             raise RunError("unsupported_catalog_version")
@@ -120,6 +120,17 @@ def initialize(db: duckdb.DuckDBPyConnection) -> None:
             CREATE TABLE IF NOT EXISTS {catalog}.ops.publication_receipts (
                 run_id VARCHAR PRIMARY KEY, config_digest VARCHAR NOT NULL,
                 sql_digest VARCHAR NOT NULL, recorded_at TIMESTAMPTZ NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS {catalog}.ops.checkpoints (
+                layer VARCHAR, target_table VARCHAR, watermark TIMESTAMPTZ NOT NULL,
+                fingerprint VARCHAR NOT NULL, run_id VARCHAR NOT NULL,
+                PRIMARY KEY (layer, target_table)
+            );
+            CREATE TABLE IF NOT EXISTS {catalog}.ops.date_batches (
+                run_id VARCHAR, dataset_id VARCHAR, ordinal INTEGER,
+                lower_date DATE, upper_date DATE, inserted_rows BIGINT, duration_ms BIGINT,
+                memory_bytes BIGINT, temporary_bytes BIGINT,
+                PRIMARY KEY (run_id, dataset_id, ordinal)
             );
             CREATE TABLE IF NOT EXISTS {catalog}.ops.publications (
                 layer VARCHAR, target_table VARCHAR, dataset_id VARCHAR, run_id VARCHAR,
@@ -156,6 +167,7 @@ def history(plan: Plan, limit: int) -> list[dict]:
                 [limit],
             )
         )
+        version = db.execute(f"SELECT version FROM {catalog}.ops.catalog").fetchone()
         for row in rows:
             row["datasets"] = records(
                 db.execute(
@@ -175,4 +187,15 @@ def history(plan: Plan, limit: int) -> list[dict]:
                     [row["run_id"]],
                 )
             )
+            if version and version[0] >= 3:
+                row["date_batches"] = records(
+                    db.execute(
+                        f"""
+                    SELECT dataset_id, ordinal, lower_date, upper_date, inserted_rows, duration_ms,
+                           memory_bytes, temporary_bytes
+                    FROM {catalog}.ops.date_batches WHERE run_id=? ORDER BY dataset_id, ordinal
+                    """,
+                        [row["run_id"]],
+                    )
+                )
         return rows

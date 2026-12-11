@@ -14,6 +14,7 @@ from .config import Dataset, Plan, Rule, quote
 from .extract import extract
 from .native_extract import extract_native, literal, prepare_extension
 from .storage import RunError, current_catalog, initialize, seal, writer
+from .strategies import apply_changes, date_transform, target_name
 
 
 def scalar(db: duckdb.DuckDBPyConnection, query: str) -> int:
@@ -195,6 +196,7 @@ def run_locked(
             dataset = plan.datasets[current]
             stage = stages[current]
             streamed = source_count = None
+            changes = dataset.extract is not None and dataset.extract.changes is not None
             if current in native:
                 streamed, source_count = native_counts[current]
             else:
@@ -203,12 +205,28 @@ def run_locked(
                 db.execute(f"CREATE TEMP TABLE {stage} ({fields})")
                 if dataset.extract:
                     phase = "extraction"
-                    streamed, source_count = extract(
-                        db, stage, dataset, plan.sources[dataset.extract.connection]
-                    )
+                    if changes:
+                        stage, streamed, source_count = apply_changes(
+                            db,
+                            catalog,
+                            plan,
+                            dataset,
+                            stage,
+                            run_id,
+                        )
+                        stages[current] = stage
+                    else:
+                        streamed, source_count = extract(
+                            db, stage, dataset, plan.sources[dataset.extract.connection]
+                        )
                 else:
                     phase = "transformation"
-                    transform(db, stage, dataset, stages, plan.queries[current, ""])
+                    if dataset.date_batch is not None:
+                        date_transform(
+                            db, catalog, stage, dataset, stages, plan.queries[current, ""], run_id
+                        )
+                    else:
+                        transform(db, stage, dataset, stages, plan.queries[current, ""])
             phase = "quality"
             rows = scalar(db, f"SELECT count(*) FROM {stage}")
             dataset_metrics.append(
@@ -227,8 +245,9 @@ def run_locked(
                 )
             )
             if streamed is not None:
-                passed = rows == streamed and (source_count is None or source_count == rows)
-                rule_metrics.append((run_id, current, "@reconciliation", passed, True, rows))
+                observed = streamed if changes else rows
+                passed = observed == streamed and (source_count is None or source_count == observed)
+                rule_metrics.append((run_id, current, "@reconciliation", passed, True, observed))
                 if not passed:
                     raise RunError("row_count_reconciliation_failed")
             required = [c.target for c in dataset.columns if not c.nullable]
@@ -254,11 +273,21 @@ def run_locked(
         phase = "publication"
         for key in plan.order:
             dataset = plan.datasets[key]
-            target = f"{catalog}.{quote(dataset.layer)}.{quote(dataset.table)}"
-            db.execute(f"CREATE OR REPLACE TABLE {target} AS SELECT * FROM {stages[key]}")
-            for column in dataset.columns:
-                if not column.nullable:
-                    db.execute(f"ALTER TABLE {target} ALTER {quote(column.target)} SET NOT NULL")
+            if dataset.extract is None or dataset.extract.changes is None:
+                target = target_name(catalog, dataset)
+                db.execute(f"CREATE OR REPLACE TABLE {target} AS SELECT * FROM {stages[key]}")
+                for column in dataset.columns:
+                    if not column.nullable:
+                        db.execute(
+                            f"ALTER TABLE {target} ALTER {quote(column.target)} SET NOT NULL"
+                        )
+                if dataset.layer == "raw":
+                    db.execute(
+                        f"""
+                        DELETE FROM {catalog}.ops.checkpoints WHERE layer = ? AND target_table = ?
+                        """,
+                        [dataset.layer, dataset.table],
+                    )
             db.execute(
                 f"""
                 INSERT OR REPLACE INTO {catalog}.ops.publications VALUES (?, ?, ?, ?)

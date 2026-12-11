@@ -113,7 +113,7 @@ def command(*args):
 with psycopg.connect(admin, autocommit=True) as provisioner:
     provisioner.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(database)))
     try:
-        assert command("init")["migrations"] == [1]
+        assert command("init")["migrations"] == [1, 2]
         revision = command("import", str(Path("config.yaml").resolve()))["revision_id"]
         assert command("validate", "--revision", revision)["status"] == "valid"
         assert command("plan", "--revision", revision)["order"][-1] == "gold_customer_sales"

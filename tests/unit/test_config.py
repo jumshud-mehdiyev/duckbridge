@@ -87,8 +87,8 @@ def test_reject_sql_outside_declared_bindings(example: Path, sql: str) -> None:
 @pytest.mark.parametrize(
     ("changes", "match"),
     [
-        ({"load_type": "INCREMENTAL"}, "schema invalid"),
-        ({"strategy": "STATIC_MUTABLE"}, "schema invalid"),
+        ({"load_type": "INCREMENTAL"}, "invalid change strategy"),
+        ({"strategy": "STATIC_MUTABLE"}, "invalid change strategy"),
         ({"count_mode": "EXACT"}, "choose count_mode or exact_count"),
         ({"engine": "postgres_query"}, "requires a remote_sql"),
         ({"engine": "attach"}, "requires a pinned postgres_extension"),

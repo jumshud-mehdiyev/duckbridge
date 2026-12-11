@@ -41,7 +41,7 @@ def metadata_db(monkeypatch: pytest.MonkeyPatch) -> Iterator[str]:
         monkeypatch.setenv("DUCKBRIDGE_METADATA_DSN", metadata)
         try:
             with connect() as pg:
-                assert migrate(pg) == migrate(pg) == [1]
+                assert migrate(pg) == migrate(pg) == [1, 2]
             yield admin_dsn
         finally:
             admin.execute(sql.SQL("DROP DATABASE {} WITH (FORCE)").format(sql.Identifier(database)))
@@ -315,5 +315,40 @@ def test_version_one_workspace_receives_additive_receipt_migration(
         db.execute("INSERT INTO ops.catalog VALUES (1)")
     run(plan)
     with duckdb.connect(str(plan.path), read_only=True) as db:
-        assert db.execute("SELECT version FROM ops.catalog").fetchone() == (2,)
+        assert db.execute("SELECT version FROM ops.catalog").fetchone() == (3,)
     assert receipt_count(example) == 1
+
+
+def test_metadata_executes_frozen_change_and_batch_strategies(
+    example: Path, metadata_db: str
+) -> None:
+    settings = yaml.safe_load(example.read_text())
+    orders = next(d for d in settings["datasets"] if d["id"] == "raw_orders")
+    orders["extract"].update(
+        load_type="INCREMENTAL",
+        incremental={"watermark": "ordered_at", "keys": ["id"], "start_at": "2000-01-01T00:00:00Z"},
+    )
+    settings["datasets"].append(
+        {
+            "id": "orders_batched",
+            "layer": "silver",
+            "table": "orders_batched",
+            "depends_on": ["raw_orders"],
+            "sql": "sql/orders_batched.sql",
+            "transform_strategy": "DATE_BATCH",
+            "date_batch": {"relation": "raw_orders", "date_column": "ordered_at", "batch_days": 10},
+            "columns": [{"source": "id", "target": "id", "type": "INTEGER"}],
+        }
+    )
+    example.write_text(yaml.safe_dump(settings))
+    sql_path = example.parent / "sql/orders_batched.sql"
+    sql_path.write_text("SELECT id FROM raw_orders WHERE {{batch_filter}}")
+    import_active(example)
+    sql_path.unlink()
+    with connect() as pg:
+        result = orchestration.execute(pg, "default", "strategy")
+        assert result["state"] == "SUCCESS"
+    with duckdb.connect(str(example.parent / "state/analytics.duckdb"), read_only=True) as db:
+        assert db.execute("SELECT count(*) FROM silver.orders_batched").fetchone()[0] > 0
+        assert db.execute("SELECT count(*) FROM ops.checkpoints").fetchone() == (1,)
+        assert db.execute("SELECT sum(inserted_rows) FROM ops.date_batches").fetchone()[0] > 0

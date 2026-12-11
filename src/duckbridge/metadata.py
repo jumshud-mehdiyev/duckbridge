@@ -158,6 +158,16 @@ def revision_digest(config: Config, assets: dict[str, str], options: PipelineOpt
     content = config.model_dump()
     content["sources"].sort(key=lambda row: row["id"])
     content["datasets"].sort(key=lambda row: row["id"])
+    # New optional settings must not invalidate immutable pre-strategy revisions.
+    for dataset in content["datasets"]:
+        if dataset["transform_strategy"] == "STANDARD":
+            dataset.pop("transform_strategy")
+        if dataset["date_batch"] is None:
+            dataset.pop("date_batch")
+        if (extract := dataset["extract"]) is not None:
+            for field in ("incremental", "static_mutable"):
+                if extract[field] is None:
+                    extract.pop(field)
     settings = options.model_dump()
     settings["serving"].sort(key=lambda row: (row["schema_name"], row["table_name"]))
     return hashlib.sha256(
@@ -186,8 +196,18 @@ def insert_datasets(pg: Connection, config: Config, revision: UUID) -> None:
     for dataset in config.datasets:
         key = dataset.id
         pg.execute(
-            "INSERT INTO duckbridge_meta.dataset VALUES (%s,%s,%s,%s,%s,%s)",
-            [revision, key, dataset.layer, dataset.table, dataset.sql, dataset.contract_version],
+            """INSERT INTO duckbridge_meta.dataset
+               (revision_id,dataset_key,layer,table_name,sql_path,contract_version,transform_options)
+               VALUES (%s,%s,%s,%s,%s,%s,%s)""",
+            [
+                revision,
+                key,
+                dataset.layer,
+                dataset.table,
+                dataset.sql,
+                dataset.contract_version,
+                Jsonb(dataset.model_dump(include={"transform_strategy", "date_batch"})),
+            ],
         )
     for dataset in config.datasets:
         key = dataset.id
@@ -351,11 +371,12 @@ def load_revision(pg: Connection, pipeline: str, revision: UUID | None = None) -
             "columns": [],
             "depends_on": [],
             "rules": [],
+            **row["transform_options"],
         }
         for row in rows(
             pg,
             """
-            SELECT dataset_key,table_name,layer,sql_path,contract_version
+            SELECT dataset_key,table_name,layer,sql_path,contract_version,transform_options
             FROM duckbridge_meta.dataset WHERE revision_id=%s ORDER BY dataset_key
             """,
             key,
