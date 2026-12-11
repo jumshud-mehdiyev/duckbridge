@@ -131,168 +131,184 @@ def preload_native(
     return counts
 
 
-def run(plan: Plan, *, before_commit: Callable[[], None] | None = None) -> str:
-    run_id = uuid4().hex
-    started = time.monotonic()
-    native = {
+def native_keys(plan: Plan) -> set[str]:
+    return {
         key
         for key, dataset in plan.datasets.items()
         if dataset.extract is not None and dataset.extract.engine != "psycopg"
     }
-    with writer(plan, native_import=bool(native)) as db:
+
+
+def run(plan: Plan, *, before_commit: Callable[[], None] | None = None) -> str:
+    with writer(plan, native_import=bool(native_keys(plan))) as db:
         initialize(db)
-        catalog = current_catalog(db)
+        return run_locked(db, plan, uuid4().hex, before_commit=before_commit)
+
+
+def run_locked(
+    db: duckdb.DuckDBPyConnection,
+    plan: Plan,
+    run_id: str,
+    *,
+    before_commit: Callable[[], None] | None = None,
+) -> str:
+    """Execute with exclusive workspace ownership already held by the caller."""
+    started = time.monotonic()
+    native = native_keys(plan)
+    catalog = current_catalog(db)
+    db.execute(
+        f"""
+        INSERT INTO {catalog}.ops.runs (run_id, status, started_at, config_digest, sql_digest,
+                              duckdb_version, psycopg_version)
+        VALUES (?, 'running', ?, ?, ?, ?, ?)
+        """,
+        [
+            run_id,
+            datetime.now(UTC),
+            plan.config_digest,
+            plan.sql_digest,
+            duckdb.__version__,
+            psycopg.__version__,
+        ],
+    )
+    dataset_metrics: list[tuple] = []
+    rule_metrics: list[tuple] = []
+    stages = {key: f'temp.main."stage_{run_id}_{index}"' for index, key in enumerate(plan.order)}
+    native_counts = {}
+    native_duration = {}
+    current = None
+    phase = "staging"
+    transaction_started = False
+    try:
+        for current in plan.order:
+            if current in native:
+                phase = "extraction"
+                native_started = time.monotonic()
+                native_counts[current] = preload_native(db, plan, current, stages[current])
+                native_duration[current] = time.monotonic() - native_started
+        if native:
+            seal(db)
+        db.begin()
+        transaction_started = True
+        for current in plan.order:
+            dataset_started = time.monotonic()
+            dataset = plan.datasets[current]
+            stage = stages[current]
+            streamed = source_count = None
+            if current in native:
+                streamed, source_count = native_counts[current]
+            else:
+                fields = ", ".join(f"{quote(c.target)} {c.type}" for c in dataset.columns)
+                phase = "staging"
+                db.execute(f"CREATE TEMP TABLE {stage} ({fields})")
+                if dataset.extract:
+                    phase = "extraction"
+                    streamed, source_count = extract(
+                        db, stage, dataset, plan.sources[dataset.extract.connection]
+                    )
+                else:
+                    phase = "transformation"
+                    transform(db, stage, dataset, stages, plan.queries[current, ""])
+            phase = "quality"
+            rows = scalar(db, f"SELECT count(*) FROM {stage}")
+            dataset_metrics.append(
+                (
+                    run_id,
+                    current,
+                    dataset.layer,
+                    dataset.table,
+                    rows,
+                    streamed,
+                    source_count,
+                    round(
+                        (time.monotonic() - dataset_started + native_duration.get(current, 0))
+                        * 1000
+                    ),
+                )
+            )
+            if streamed is not None:
+                passed = rows == streamed and (source_count is None or source_count == rows)
+                rule_metrics.append((run_id, current, "@reconciliation", passed, True, rows))
+                if not passed:
+                    raise RunError("row_count_reconciliation_failed")
+            required = [c.target for c in dataset.columns if not c.nullable]
+            rules = list(dataset.rules)
+            if required:
+                rules.insert(
+                    0,
+                    Rule.model_construct(
+                        id="@nullability", kind="not_null", columns=required, blocking=True
+                    ),
+                )
+            failures = []
+            for rule in rules:
+                passed, observed = violations(
+                    db, stage, rule, rows, plan.queries.get((current, rule.id))
+                )
+                rule_metrics.append((run_id, current, rule.id, passed, rule.blocking, observed))
+                if not passed and rule.blocking:
+                    failures.append(rule.id)
+            if failures:
+                raise RunError("blocking_quality_failure")
+        current = None
+        phase = "publication"
+        for key in plan.order:
+            dataset = plan.datasets[key]
+            target = f"{catalog}.{quote(dataset.layer)}.{quote(dataset.table)}"
+            db.execute(f"CREATE OR REPLACE TABLE {target} AS SELECT * FROM {stages[key]}")
+            for column in dataset.columns:
+                if not column.nullable:
+                    db.execute(f"ALTER TABLE {target} ALTER {quote(column.target)} SET NOT NULL")
+            db.execute(
+                f"""
+                INSERT OR REPLACE INTO {catalog}.ops.publications VALUES (?, ?, ?, ?)
+                """,
+                [dataset.layer, dataset.table, key, run_id],
+            )
+        record_metrics(db, catalog, dataset_metrics, rule_metrics)
         db.execute(
             f"""
-            INSERT INTO {catalog}.ops.runs (run_id, status, started_at, config_digest, sql_digest,
-                                  duckdb_version, psycopg_version)
-            VALUES (?, 'running', ?, ?, ?, ?, ?)
+            UPDATE {catalog}.ops.runs SET status = 'succeeded', finished_at = ?,
+                duration_ms = ? WHERE run_id = ?
             """,
-            [
-                run_id,
-                datetime.now(UTC),
-                plan.config_digest,
-                plan.sql_digest,
-                duckdb.__version__,
-                psycopg.__version__,
-            ],
+            [datetime.now(UTC), round((time.monotonic() - started) * 1000), run_id],
         )
-        dataset_metrics: list[tuple] = []
-        rule_metrics: list[tuple] = []
-        stages = {
-            key: f'temp.main."stage_{run_id}_{index}"' for index, key in enumerate(plan.order)
-        }
-        native_counts = {}
-        native_duration = {}
-        current = None
-        phase = "staging"
-        transaction_started = False
+        db.execute(
+            f"""INSERT INTO {catalog}.ops.publication_receipts
+                (run_id, config_digest, sql_digest, recorded_at)
+                VALUES (?, ?, ?, ?)""",
+            [run_id, plan.config_digest, plan.sql_digest, datetime.now(UTC)],
+        )
+        if before_commit is not None:
+            phase = "pre_commit"
+            before_commit()
+    except (Exception, KeyboardInterrupt) as exc:
+        if transaction_started:
+            db.rollback()
+        code = "run_cancelled" if isinstance(exc, KeyboardInterrupt) else diagnostic(exc, phase)
+        db.begin()
         try:
-            for current in plan.order:
-                if current in native:
-                    phase = "extraction"
-                    native_started = time.monotonic()
-                    native_counts[current] = preload_native(db, plan, current, stages[current])
-                    native_duration[current] = time.monotonic() - native_started
-            if native:
-                seal(db)
-            db.begin()
-            transaction_started = True
-            for current in plan.order:
-                dataset_started = time.monotonic()
-                dataset = plan.datasets[current]
-                stage = stages[current]
-                streamed = source_count = None
-                if current in native:
-                    streamed, source_count = native_counts[current]
-                else:
-                    fields = ", ".join(f"{quote(c.target)} {c.type}" for c in dataset.columns)
-                    phase = "staging"
-                    db.execute(f"CREATE TEMP TABLE {stage} ({fields})")
-                    if dataset.extract:
-                        phase = "extraction"
-                        streamed, source_count = extract(
-                            db, stage, dataset, plan.sources[dataset.extract.connection]
-                        )
-                    else:
-                        phase = "transformation"
-                        transform(db, stage, dataset, stages, plan.queries[current, ""])
-                phase = "quality"
-                rows = scalar(db, f"SELECT count(*) FROM {stage}")
-                dataset_metrics.append(
-                    (
-                        run_id,
-                        current,
-                        dataset.layer,
-                        dataset.table,
-                        rows,
-                        streamed,
-                        source_count,
-                        round(
-                            (time.monotonic() - dataset_started + native_duration.get(current, 0))
-                            * 1000
-                        ),
-                    )
-                )
-                if streamed is not None:
-                    passed = rows == streamed and (source_count is None or source_count == rows)
-                    rule_metrics.append((run_id, current, "@reconciliation", passed, True, rows))
-                    if not passed:
-                        raise RunError("row_count_reconciliation_failed")
-                required = [c.target for c in dataset.columns if not c.nullable]
-                rules = list(dataset.rules)
-                if required:
-                    rules.insert(
-                        0,
-                        Rule.model_construct(
-                            id="@nullability", kind="not_null", columns=required, blocking=True
-                        ),
-                    )
-                failures = []
-                for rule in rules:
-                    passed, observed = violations(
-                        db, stage, rule, rows, plan.queries.get((current, rule.id))
-                    )
-                    rule_metrics.append((run_id, current, rule.id, passed, rule.blocking, observed))
-                    if not passed and rule.blocking:
-                        failures.append(rule.id)
-                if failures:
-                    raise RunError("blocking_quality_failure")
-            current = None
-            phase = "publication"
-            for key in plan.order:
-                dataset = plan.datasets[key]
-                target = f"{catalog}.{quote(dataset.layer)}.{quote(dataset.table)}"
-                db.execute(f"CREATE OR REPLACE TABLE {target} AS SELECT * FROM {stages[key]}")
-                for column in dataset.columns:
-                    if not column.nullable:
-                        db.execute(
-                            f"ALTER TABLE {target} ALTER {quote(column.target)} SET NOT NULL"
-                        )
-                db.execute(
-                    f"""
-                    INSERT OR REPLACE INTO {catalog}.ops.publications VALUES (?, ?, ?, ?)
-                    """,
-                    [dataset.layer, dataset.table, key, run_id],
-                )
             record_metrics(db, catalog, dataset_metrics, rule_metrics)
             db.execute(
                 f"""
-                UPDATE {catalog}.ops.runs SET status = 'succeeded', finished_at = ?,
-                    duration_ms = ? WHERE run_id = ?
+                UPDATE {catalog}.ops.runs SET status = 'failed', finished_at = ?, duration_ms = ?,
+                    diagnostic = ?, dataset_id = ? WHERE run_id = ?
                 """,
-                [datetime.now(UTC), round((time.monotonic() - started) * 1000), run_id],
+                [
+                    datetime.now(UTC),
+                    round((time.monotonic() - started) * 1000),
+                    code,
+                    current,
+                    run_id,
+                ],
             )
-            if before_commit is not None:
-                phase = "pre_commit"
-                before_commit()
-        except (Exception, KeyboardInterrupt) as exc:
-            if transaction_started:
-                db.rollback()
-            code = "run_cancelled" if isinstance(exc, KeyboardInterrupt) else diagnostic(exc, phase)
-            db.begin()
-            try:
-                record_metrics(db, catalog, dataset_metrics, rule_metrics)
-                db.execute(
-                    f"""
-                    UPDATE {catalog}.ops.runs SET status = 'failed', finished_at = ?, duration_ms = ?,
-                        diagnostic = ?, dataset_id = ? WHERE run_id = ?
-                    """,
-                    [
-                        datetime.now(UTC),
-                        round((time.monotonic() - started) * 1000),
-                        code,
-                        current,
-                        run_id,
-                    ],
-                )
-                db.commit()
-            except BaseException:
-                db.rollback()
-                raise
-            if isinstance(exc, KeyboardInterrupt):
-                raise
-            raise RunError(code) from None
-        # If commit acknowledgment is ambiguous, leave the durable status authoritative.
-        db.commit()
+            db.commit()
+        except BaseException:
+            db.rollback()
+            raise
+        if isinstance(exc, KeyboardInterrupt):
+            raise
+        raise RunError(code) from None
+    # If commit acknowledgment is ambiguous, leave the durable status authoritative.
+    db.commit()
     return run_id

@@ -53,6 +53,10 @@ Quality rule IDs are unique within each dataset:
 - `sql` reads the staged dataset as `candidate` and returns one nonnegative integer violation count. Zero passes.
 - Rules block by default. Set `blocking: false` to retain a failed check as a warning on a successful run.
 
+## PostgreSQL metadata control plane
+
+Use `duckbridge metadata` to initialize a PostgreSQL catalog, import and activate an immutable revision, preview the plan, run a pipeline by idempotency key, and reconcile a lost acknowledgment. Standalone YAML remains available. DuckDB records the publication receipt atomically with its tables, and PostgreSQL mirrors the receipt and step outcomes afterward. See the [metadata setup and recovery guide](docs/METADATA.md).
+
 ## Native extraction opt-in
 
 For STANDARD full refresh, `attach` uses a read-only PostgreSQL attachment and native CTAS. It is the preferred native profile. YAML v1 without an engine continues to use `psycopg`. Choose `postgres_query` for a reviewed remote SELECT and provide its relative `remote_sql` file. The runner projects the configured source columns from that query. EXACT wraps the same query to count rows in the same transaction, so use a deterministic SELECT with the required column aliases.

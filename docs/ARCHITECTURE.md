@@ -52,6 +52,10 @@ compose.yaml           Local synthetic PostgreSQL and runner profiles
 
 Use strict YAML parsing and typed validation. Reject unknown fields, duplicate IDs or keys, ambiguous mappings, out-of-root SQL paths, incompatible layers and dependency cycles. Column mappings name the source and target, type coercion and null behavior. Use deterministic topological sorting with stable ties and compute the downstream closure for a changed source and upstream prerequisites for a targeted run.
 
+### Implemented PostgreSQL control plane
+
+One PostgreSQL schema stores source and dataset revisions, named pipelines, ordered steps, serving descriptors, and execution state for one local workspace. YAML import and PostgreSQL execution share the config compiler and dependency planner. An execution pins its revision, including SQL assets. Native DuckDB remains authoritative for publication. It writes an append-only receipt atomically with table replacements. A PostgreSQL session claim and the local writer lock guard reconciliation. A durable receipt can settle an interrupted acknowledgment after the current publication markers have advanced. See the [metadata schema and workflow](METADATA.md).
+
 ## Extraction and layers
 
 - Use psycopg 3 with named cursors and bounded fetch batches. Use read-only PostgreSQL REPEATABLE READ transactions per source table or configured source group. Read bounds and extract within the same snapshot. Default to one active read per physical source endpoint and one extraction worker. Bound connection acquisition, connect, statement, idle-in-transaction and elapsed extraction times. Aliases share a connection budget. Deployments with several workspaces must allocate their limits so the sum fits the database budget. Apply session timeouts, explicit projections, indexed predicates and per-source limits. Separate databases have independent snapshots.

@@ -9,7 +9,7 @@ import duckdb
 
 from .config import Plan, quote
 
-CATALOG_VERSION = 1
+CATALOG_VERSION = 2
 
 
 class BusyError(Exception):
@@ -88,6 +88,8 @@ def initialize(db: duckdb.DuckDBPyConnection) -> None:
         versions = db.execute(f"SELECT version FROM {catalog}.ops.catalog").fetchall()
         if not versions:
             db.execute(f"INSERT INTO {catalog}.ops.catalog VALUES (?)", [CATALOG_VERSION])
+        elif versions == [(1,)]:
+            db.execute(f"UPDATE {catalog}.ops.catalog SET version = ?", [CATALOG_VERSION])
         elif versions != [(CATALOG_VERSION,)]:
             raise RunError("unsupported_catalog_version")
         for name in ("raw", "silver", "gold"):
@@ -109,6 +111,15 @@ def initialize(db: duckdb.DuckDBPyConnection) -> None:
                 run_id VARCHAR, dataset_id VARCHAR, rule_id VARCHAR,
                 passed BOOLEAN, blocking BOOLEAN, observed BIGINT,
                 PRIMARY KEY (run_id, dataset_id, rule_id)
+            );
+            CREATE TABLE IF NOT EXISTS {catalog}.ops.workspace_identity (
+                singleton BOOLEAN PRIMARY KEY CHECK (singleton), workspace_id UUID NOT NULL
+            );
+            INSERT INTO {catalog}.ops.workspace_identity
+                SELECT true, uuid() WHERE NOT EXISTS (SELECT 1 FROM {catalog}.ops.workspace_identity);
+            CREATE TABLE IF NOT EXISTS {catalog}.ops.publication_receipts (
+                run_id VARCHAR PRIMARY KEY, config_digest VARCHAR NOT NULL,
+                sql_digest VARCHAR NOT NULL, recorded_at TIMESTAMPTZ NOT NULL
             );
             CREATE TABLE IF NOT EXISTS {catalog}.ops.publications (
                 layer VARCHAR, target_table VARCHAR, dataset_id VARCHAR, run_id VARCHAR,

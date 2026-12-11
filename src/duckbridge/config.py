@@ -187,13 +187,27 @@ def topological(datasets: dict[str, Dataset]) -> tuple[str, ...]:
 
 
 def read_query(
-    root: Path, filename: str, dependencies: set[str] | None, parser: duckdb.DuckDBPyConnection
+    root: Path,
+    filename: str,
+    dependencies: set[str] | None,
+    parser: duckdb.DuckDBPyConnection,
+    assets: dict[str, str] | None = None,
 ) -> str:
     try:
-        path = (root / filename).resolve()
-        if Path(filename).is_absolute() or not path.is_relative_to(root) or path.suffix != ".sql":
+        relative = Path(filename)
+        if relative.is_absolute() or ".." in relative.parts or relative.suffix != ".sql":
             raise ConfigError("SQL paths must be relative .sql files within the config directory")
-        query = path.read_text(encoding="utf-8")
+        if assets is None:
+            path = (root / relative).resolve()
+            if not path.is_relative_to(root):
+                raise ConfigError(
+                    "SQL paths must be relative .sql files within the config directory"
+                )
+            query = path.read_text(encoding="utf-8")
+        elif filename in assets:
+            query = assets[filename]
+        else:
+            raise ConfigError("SQL asset is missing from the stored revision")
         statements = parser.extract_statements(query)
         if len(statements) != 1 or statements[0].type != duckdb.StatementType.SELECT:
             raise ConfigError("SQL must contain one SELECT")
@@ -239,7 +253,7 @@ def validate_rule(rule: Rule, columns: set[str]) -> None:
         raise ConfigError(f"invalid quality rule {rule.id}")
 
 
-def load_config(filename: Path) -> Plan:
+def read_config(filename: Path) -> tuple[Config, bytes]:
     try:
         filename = filename.resolve()
         content = filename.read_bytes()
@@ -249,6 +263,17 @@ def load_config(filename: Path) -> Plan:
         raise ConfigError(f"configuration schema invalid ({exc.error_count()} errors)") from None
     except (OSError, ValueError, RuntimeError, yaml.YAMLError):
         raise ConfigError("configuration could not be read or parsed") from None
+    return config, content
+
+
+def load_config(filename: Path) -> Plan:
+    config, content = read_config(filename)
+    return compile_config(config, filename.resolve().parent, hashlib.sha256(content).hexdigest())
+
+
+def compile_config(
+    config: Config, root: Path, config_digest: str, assets: dict[str, str] | None = None
+) -> Plan:
     unique([s.id for s in config.sources], "source ID")
     unique([d.id for d in config.datasets], "dataset ID")
     unique([(d.layer, d.table) for d in config.datasets], "dataset target")
@@ -316,7 +341,7 @@ def load_config(filename: Path) -> Plan:
                             f"EXACT native extraction requires one source connection in {key}"
                         )
                 if spec.remote_sql:
-                    remote_queries[key] = read_query(filename.parent, spec.remote_sql, None, parser)
+                    remote_queries[key] = read_query(root, spec.remote_sql, None, parser, assets)
                 projection = [c.source for c in dataset.columns]
                 unique(projection, "Raw projection")
                 if spec.engine != "psycopg":
@@ -336,12 +361,12 @@ def load_config(filename: Path) -> Plan:
                 ):
                     raise ConfigError(f"invalid transformation definition in {key}")
                 queries[key, ""] = read_query(
-                    filename.parent, dataset.sql, set(dataset.depends_on), parser
+                    root, dataset.sql, set(dataset.depends_on), parser, assets
                 )
             for rule in dataset.rules:
                 if rule.sql is not None:
                     queries[key, rule.id] = read_query(
-                        filename.parent, rule.sql, {"candidate"}, parser
+                        root, rule.sql, {"candidate"}, parser, assets
                     )
     for query_key, query in sorted(queries.items()):
         digest.update(repr((query_key, query)).encode())
@@ -351,9 +376,9 @@ def load_config(filename: Path) -> Plan:
     try:
         if extension:
             extension = extension.model_copy(
-                update={"path": str((filename.parent / extension.path).resolve())}
+                update={"path": str((root / extension.path).resolve())}
             )
-        workspace_path = (filename.parent / config.workspace.path).resolve()
+        workspace_path = (root / config.workspace.path).resolve()
     except (OSError, RuntimeError, ValueError):
         raise ConfigError("workspace path could not be resolved") from None
     return Plan(
@@ -363,7 +388,7 @@ def load_config(filename: Path) -> Plan:
         datasets,
         order,
         queries,
-        hashlib.sha256(content).hexdigest(),
+        config_digest,
         digest.hexdigest(),
         extension,
         remote_queries,

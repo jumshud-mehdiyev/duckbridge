@@ -81,3 +81,47 @@ with duckdb.connect("state/analytics.duckdb", read_only=True) as db:
 print("Installed-wheel native extraction smoke passed")
 PY
 fi
+
+# Exercise the SQL migration packaged in the installed wheel on a disposable database.
+if [[ -n ${DUCKBRIDGE_ADMIN_PASSWORD:-} ]]; then
+    runtime/bin/python - <<'PY'
+import json
+import os
+import subprocess
+from pathlib import Path
+from uuid import uuid4
+
+import psycopg
+from psycopg import sql
+from psycopg.conninfo import conninfo_to_dict, make_conninfo
+
+source = os.environ["DUCKBRIDGE_SYNTHETIC_DSN"]
+params = conninfo_to_dict(source)
+assert params.get("host") == "127.0.0.1" and params.get("dbname") == "duckbridge_synthetic"
+assert params.get("user") == "duckbridge_reader" and not params.keys() & {"hostaddr", "service"}
+admin = make_conninfo(source, user="postgres", password=os.environ["DUCKBRIDGE_ADMIN_PASSWORD"])
+database = "duckbridge_wheel_" + uuid4().hex
+env = {**os.environ, "DUCKBRIDGE_METADATA_DSN": make_conninfo(admin, dbname=database)}
+
+def command(*args):
+    result = subprocess.run(
+        ["runtime/bin/duckbridge", "metadata", *args], env=env,
+        capture_output=True, text=True, check=True, timeout=30,
+    )
+    return json.loads(result.stdout)
+
+with psycopg.connect(admin, autocommit=True) as provisioner:
+    provisioner.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(database)))
+    try:
+        assert command("init")["migrations"] == [1]
+        revision = command("import", str(Path("config.yaml").resolve()))["revision_id"]
+        assert command("validate", "--revision", revision)["status"] == "valid"
+        assert command("plan", "--revision", revision)["order"][-1] == "gold_customer_sales"
+        assert command("activate", "--revision", revision)["status"] == "active"
+        assert command("run", "--request-key", "wheel-smoke")["state"] == "SUCCESS"
+        assert command("history")["runs"][0]["receipt"]["run_id"]
+    finally:
+        provisioner.execute(sql.SQL("DROP DATABASE {} WITH (FORCE)").format(sql.Identifier(database)))
+print("Installed-wheel metadata migration and execution smoke passed")
+PY
+fi
