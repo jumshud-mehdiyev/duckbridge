@@ -1,0 +1,14 @@
+services:
+  postgres:
+    build: ./examples/synthetic
+    environment:
+      POSTGRES_DB: duckbridge_synthetic
+      POSTGRES_PASSWORD: ${DUCKBRIDGE_ADMIN_PASSWORD:?generate a disposable admin password}
+      DUCKBRIDGE_READER_PASSWORD: ${DUCKBRIDGE_READER_PASSWORD:?generate a disposable reader password}
+    ports:
+      - "127.0.0.1::5432"
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "postgres", "-h", "127.0.0.1", "-d", "duckbridge_synthetic"]
+      interval: 1s
+      timeout: 3s
+      retries: 30
