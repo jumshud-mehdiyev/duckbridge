@@ -120,13 +120,13 @@ with psycopg.connect(admin, autocommit=True) as provisioner:
         assert command("activate", "--revision", revision)["status"] == "active"
         assert command("run", "--request-key", "wheel-smoke")["state"] == "SUCCESS"
         assert command("history")["runs"][0]["receipt"]["run_id"]
-    assert command("submit", "--request-key", "worker-smoke")["status"] == "submitted"
-    for state in ("SUCCESS", "IDLE"):
-        worker = subprocess.run(
-            ["runtime/bin/duckbridge-worker", "--pipeline", "default"],
-            env=env, capture_output=True, text=True, check=True, timeout=30,
-        )
-        assert json.loads(worker.stdout)["state"] == state
+        assert command("submit", "--request-key", "worker-smoke")["status"] == "submitted"
+        for state in ("SUCCESS", "IDLE"):
+            worker = subprocess.run(
+                ["runtime/bin/duckbridge-worker", "--pipeline", "default"],
+                env=env, capture_output=True, text=True, check=True, timeout=30,
+            )
+            assert json.loads(worker.stdout)["state"] == state
     finally:
         provisioner.execute(sql.SQL("DROP DATABASE {} WITH (FORCE)").format(sql.Identifier(database)))
 print("Installed-wheel metadata migration and execution smoke passed")

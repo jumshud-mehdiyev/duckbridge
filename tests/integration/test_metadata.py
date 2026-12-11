@@ -348,6 +348,20 @@ def test_metadata_executes_frozen_change_and_batch_strategies(
     with connect() as pg:
         result = orchestration.execute(pg, "default", "strategy")
         assert result["state"] == "SUCCESS"
+    from duckbridge.worker import enqueue, work_once
+
+    with connect() as pg:
+        enqueue(pg, "default", "batch-progress")
+        scheduled = work_once(pg)
+        progress = pg.execute(
+            """
+            SELECT fields FROM duckbridge_meta.execution_event
+            WHERE run_id=%s AND dataset_key='orders_batched' AND event_kind='batch_prepared'
+            """,
+            [scheduled["run_id"]],
+        ).fetchall()
+        assert progress and progress[0]["fields"]["row_count"] > 0
+        assert "duration_ms" in progress[0]["fields"]
     with duckdb.connect(str(example.parent / "state/analytics.duckdb"), read_only=True) as db:
         assert db.execute("SELECT count(*) FROM silver.orders_batched").fetchone()[0] > 0
         assert db.execute("SELECT count(*) FROM ops.checkpoints").fetchone() == (1,)
@@ -595,3 +609,30 @@ def test_worker_blocks_queue_until_disconnected_commit_is_reconciled(
             "SUCCESS",
         ]
     assert receipt_count(example) == 2
+
+
+def test_worker_metadata_outage_leaves_queued_request_unclaimed(
+    example: Path,
+    metadata_db: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from duckbridge.worker import enqueue, work_once
+
+    import_active(example)
+    with connect() as pg:
+        enqueue(pg, "default", "waiting-for-store")
+    with monkeypatch.context() as patch:
+        dsn = os.environ["DUCKBRIDGE_METADATA_DSN"]
+        patch.setenv("DUCKBRIDGE_METADATA_DSN", make_conninfo(dsn, password="synthetic_canary"))
+        result = subprocess.run(
+            [sys.executable, "-m", "duckbridge.cli", "metadata", "worker"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        assert result.returncode == 3 and not result.stderr
+        assert json.loads(result.stdout)["diagnostic"] == "metadata_database_error"
+    assert not load_config(example).path.exists()
+    with connect() as pg:
+        assert work_once(pg)["state"] == "SUCCESS"
