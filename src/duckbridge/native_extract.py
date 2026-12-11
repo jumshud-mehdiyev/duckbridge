@@ -45,6 +45,8 @@ def extract_native(
     dataset: Dataset,
     source: Source,
     remote_sql: str | None,
+    *,
+    lease_fd: int | None = None,
 ) -> tuple[int, int | None]:
     request = {
         "parent_pid": os.getpid(),
@@ -64,6 +66,7 @@ def extract_native(
             text=True,
             timeout=source.extraction_timeout_s,
             check=False,
+            pass_fds=() if lease_fd is None else (lease_fd,),
         )
     except subprocess.TimeoutExpired:
         raise RunError("source_elapsed_timeout") from None

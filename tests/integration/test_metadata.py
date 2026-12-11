@@ -41,7 +41,7 @@ def metadata_db(monkeypatch: pytest.MonkeyPatch) -> Iterator[str]:
         monkeypatch.setenv("DUCKBRIDGE_METADATA_DSN", metadata)
         try:
             with connect() as pg:
-                assert migrate(pg) == migrate(pg) == [1, 2]
+                assert migrate(pg) == migrate(pg) == [1, 2, 3]
             yield admin_dsn
         finally:
             admin.execute(sql.SQL("DROP DATABASE {} WITH (FORCE)").format(sql.Identifier(database)))
@@ -352,3 +352,246 @@ def test_metadata_executes_frozen_change_and_batch_strategies(
         assert db.execute("SELECT count(*) FROM silver.orders_batched").fetchone()[0] > 0
         assert db.execute("SELECT count(*) FROM ops.checkpoints").fetchone() == (1,)
         assert db.execute("SELECT sum(inserted_rows) FROM ops.date_batches").fetchone()[0] > 0
+
+
+def schedule_pipeline(example: Path, **policy: object) -> None:
+    options = example.parent / "scheduler.yaml"
+    options.write_text(yaml.safe_dump({"schedule": policy}))
+    with connect() as pg:
+        activate(pg, "default", import_revision(pg, example, "default", options))
+
+
+def test_worker_dependency_events_and_duplicate_polls(example: Path, metadata_db: str) -> None:
+    from duckbridge.worker import enqueue, submit_event, work_once
+
+    schedule_pipeline(example, dependencies=["airflow", "quality"])
+    with connect() as pg:
+        first = enqueue(pg, "default", "request-1", "upstream-run-1")
+        assert enqueue(pg, "default", "request-1", "upstream-run-1") == first
+        with pytest.raises(RunError, match="metadata_request_key_conflict"):
+            enqueue(pg, "default", "request-1", "other")
+        assert work_once(pg)["state"] == "IDLE"
+        submit_event(pg, "default", "airflow", "failed-attempt", "upstream-run-1", False)
+        submit_event(pg, "default", "quality", "another-run", "upstream-run-2", True)
+        assert work_once(pg)["state"] == "IDLE"
+        submit_event(pg, "default", "quality", "quality-1", "upstream-run-1", True)
+        assert work_once(pg)["state"] == "IDLE"
+        for _ in range(2):
+            submit_event(pg, "default", "airflow", "success-1", "upstream-run-1", True)
+        with pytest.raises(RunError, match="metadata_event_id_conflict"):
+            submit_event(pg, "default", "airflow", "success-1", "upstream-run-1", False)
+        assert work_once(pg, "default")["state"] == "SUCCESS"
+        assert work_once(pg)["state"] == "IDLE"
+        history = orchestration.history(pg, "default", 10)
+        assert len(history) == 1
+        assert history[0]["completed_steps"] == 6 and history[0]["current_step"] is None
+        assert all(step["row_count"] is not None for step in history[0]["steps"])
+        assert pg.execute("""
+            SELECT count(*) AS n FROM duckbridge_meta.execution_event
+            WHERE event_kind='step_prepared'
+            """).fetchone() == {"n": 6}
+    assert receipt_count(example) == 1
+
+
+def test_daily_window_is_half_open_and_idempotent(example: Path, metadata_db: str) -> None:
+    from datetime import UTC, datetime
+
+    from duckbridge.worker import work_once
+
+    schedule_pipeline(
+        example,
+        timezone="America/New_York",
+        window_start="23:00",
+        window_end="01:00",
+        enqueue_daily=True,
+    )
+    with connect() as pg:
+
+        def poll(at: str) -> str:
+            return work_once(pg, now=datetime.fromisoformat(at).astimezone(UTC))["state"]
+
+        assert poll("2025-01-02T03:59:00+00:00") == "IDLE"
+        assert poll("2025-01-02T04:00:00+00:00") == "SUCCESS"
+        assert poll("2025-01-02T05:30:00+00:00") == "IDLE"
+        assert poll("2025-01-02T06:00:00+00:00") == "IDLE"
+        assert orchestration.history(pg, "default", 10)[0]["request_key"] == "schedule:2025-01-01"
+    assert receipt_count(example) == 1
+
+
+def test_worker_retries_only_confirmed_failures_and_exhausts_limit(
+    example: Path,
+    metadata_db: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from datetime import timedelta
+
+    from duckbridge.worker import enqueue, work_once
+
+    schedule_pipeline(
+        example, max_attempts=2, retry_interval_s=60, retry_on=["source_database_error"]
+    )
+    dsn = os.environ["DUCKBRIDGE_SYNTHETIC_DSN"]
+    monkeypatch.setenv("DUCKBRIDGE_SYNTHETIC_DSN", make_conninfo(dsn, password="synthetic_canary"))
+    with connect() as pg:
+        enqueue(pg, "default", "retry")
+        first = work_once(pg)
+        assert first["state"] == "FAILED" and first["attempt_no"] == 1
+        assert first["diagnostic"] == "source_database_error"
+        assert work_once(pg, now=first["finished_at"] + timedelta(seconds=59))["state"] == "IDLE"
+        second = work_once(pg, now=first["finished_at"] + timedelta(seconds=60))
+        assert second["state"] == "FAILED" and second["attempt_no"] == 2
+        monkeypatch.setenv("DUCKBRIDGE_SYNTHETIC_DSN", dsn)
+        assert work_once(pg, now=second["finished_at"] + timedelta(minutes=2))["state"] == "IDLE"
+        assert len(orchestration.history(pg, "default", 10)) == 2
+    assert receipt_count(example) == 0
+
+
+def test_worker_retention_and_recovers_post_commit_without_rerun(
+    example: Path,
+    metadata_db: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from duckbridge.worker import enqueue, work_once
+
+    schedule_pipeline(example, log_retention_days=1)
+    with connect() as pg:
+        enqueue(pg, "default", "committed")
+        with monkeypatch.context() as patch:
+
+            def unavailable(*args: object, **kwargs: object) -> None:
+                raise psycopg.OperationalError("synthetic finalization failure")
+
+            patch.setattr(orchestration, "finish_steps", unavailable)
+            partial = work_once(pg)
+            assert partial["state"] == "PARTIAL"
+            pg.execute(
+                "UPDATE duckbridge_meta.execution_event SET observed_at=now()-interval '2 days'"
+            )
+        assert work_once(pg)["state"] == "IDLE"
+        recovered = orchestration.lookup(pg, "default", "committed")
+        assert (
+            recovered
+            and recovered["state"] == "SUCCESS"
+            and recovered["run_id"] == partial["run_id"]
+        )
+        assert pg.execute("""
+            SELECT event_kind FROM duckbridge_meta.execution_event ORDER BY event_id
+            """).fetchall() == [{"event_kind": "reconciled"}]
+    assert receipt_count(example) == 1
+
+
+def test_concurrent_workers_expose_prepared_steps_before_commit(
+    example: Path,
+    metadata_db: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from duckbridge.worker import enqueue, work_once
+
+    import_active(example)
+    started, release = Event(), Event()
+    real_run = orchestration.run_locked
+
+    def hold() -> None:
+        started.set()
+        assert release.wait(10)
+
+    def blocked(db, plan, run_id, **kwargs):
+        return real_run(db, plan, run_id, before_commit=hold, **kwargs)
+
+    monkeypatch.setattr(orchestration, "run_locked", blocked)
+    with connect() as pg:
+        enqueue(pg, "default", "concurrent")
+
+    def claim() -> dict:
+        with connect() as pg:
+            return work_once(pg)
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending = pool.submit(claim)
+        try:
+            assert started.wait(10)
+            with connect() as pg:
+                row = orchestration.history(pg, "default", 1)[0]
+                assert row["state"] == "RUNNING"
+                assert row["completed_steps"] == 6
+                assert row["current_step"] == "gold_customer_sales"
+                assert row["receipt"] is None
+                with pytest.raises(RunError, match="metadata_workspace_busy"):
+                    work_once(pg)
+        finally:
+            release.set()
+        assert pending.result(10)["state"] == "SUCCESS"
+    assert receipt_count(example) == 1
+
+
+def test_worker_recovers_killed_attempt_before_retry(example: Path, metadata_db: str) -> None:
+    from datetime import UTC, datetime, timedelta
+
+    from duckbridge.worker import enqueue, work_once
+
+    schedule_pipeline(example, max_attempts=2, retry_interval_s=1, retry_on=["interrupted_run"])
+    with connect() as pg:
+        enqueue(pg, "default", "stale")
+    script = """
+import os
+from duckbridge import orchestration
+from duckbridge.metadata import connect
+from duckbridge.runner import run_locked
+from duckbridge.worker import work_once
+def killed(db, plan, run_id, **kwargs):
+    run_locked(db, plan, run_id, before_commit=lambda: os._exit(74), **kwargs)
+orchestration.run_locked = killed
+with connect() as pg:
+    work_once(pg)
+"""
+    child = subprocess.run(
+        [sys.executable, "-c", script], timeout=20, capture_output=True, text=True
+    )
+    assert child.returncode == 74, child.stderr
+    with connect() as pg:
+        result = work_once(pg, now=datetime.now(UTC) + timedelta(seconds=5))
+        assert result["state"] == "SUCCESS" and result["attempt_no"] == 2
+        assert [row["state"] for row in orchestration.history(pg, "default", 10)] == [
+            "SUCCESS",
+            "FAILED",
+        ]
+    assert receipt_count(example) == 1
+
+
+def test_worker_blocks_queue_until_disconnected_commit_is_reconciled(
+    example: Path,
+    metadata_db: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from duckbridge import worker
+
+    import_active(example)
+    real_execute = worker.execute_locked
+
+    def disconnect(pg, *args, **kwargs):
+        return real_execute(pg, *args, **kwargs, after_publication=pg.close)
+
+    with connect() as pg:
+        worker.enqueue(pg, "default", "committed")
+        with monkeypatch.context() as patch:
+            patch.setattr(worker, "execute_locked", disconnect)
+            result = worker.work_once(pg)
+            assert result["state"] == "UNCERTAIN"
+    path = load_config(example).path
+    saved = path.with_suffix(".unavailable")
+    path.rename(saved)
+    try:
+        with connect() as pg:
+            worker.enqueue(pg, "default", "waiting")
+            blocked = worker.work_once(pg)
+            assert blocked["run_id"] == result["run_id"] and blocked["state"] == "UNCERTAIN"
+            assert orchestration.lookup(pg, "default", "waiting") is None
+    finally:
+        saved.rename(path)
+    with connect() as pg:
+        assert worker.work_once(pg)["state"] == "SUCCESS"
+        assert [row["state"] for row in orchestration.history(pg, "default", 10)] == [
+            "SUCCESS",
+            "SUCCESS",
+        ]
+    assert receipt_count(example) == 2

@@ -4,6 +4,7 @@ import fcntl
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
+from pathlib import Path
 
 import duckdb
 
@@ -24,14 +25,20 @@ class RunError(Exception):
 
 
 @contextmanager
-def writer(plan: Plan, *, native_import: bool = False) -> Iterator[duckdb.DuckDBPyConnection]:
-    plan.path.parent.mkdir(parents=True, exist_ok=True)
-    lock_path = plan.path.with_name(f"{plan.path.name}.lock")
+def workspace_lock(path: Path) -> Iterator[None]:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = path.with_name(f"{path.name}.lock")
     with lock_path.open("ab") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise BusyError("workspace_writer", 0, 0) from None
+        yield
+
+
+@contextmanager
+def writer(plan: Plan, *, native_import: bool = False) -> Iterator[duckdb.DuckDBPyConnection]:
+    with workspace_lock(plan.path):
         config: dict[str, str | bool | int | float | list[str]] = {
             "threads": str(plan.workspace.threads),
             "memory_limit": f"{plan.workspace.memory_mb}MiB",

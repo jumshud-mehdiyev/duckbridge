@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import time
+from collections.abc import Callable
 from datetime import datetime, timedelta
 
 import duckdb
@@ -207,6 +208,7 @@ def date_transform(
     stages: dict[str, str],
     template: str,
     run_id: str,
+    progress: Callable[[str, str, dict], None] | None = None,
 ) -> None:
     spec = dataset.date_batch
     assert spec is not None
@@ -253,6 +255,7 @@ def date_transform(
             SELECT sum(memory_usage_bytes),sum(temporary_storage_bytes) FROM duckdb_memory()
             """).fetchone()
         assert resources is not None
+        duration = round((time.monotonic() - started) * 1000)
         db.execute(
             f"""
             INSERT INTO {catalog}.ops.date_batches VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -264,7 +267,21 @@ def date_transform(
                 lower,
                 upper,
                 inserted[0],
-                round((time.monotonic() - started) * 1000),
+                duration,
                 *resources,
             ],
         )
+        if progress is not None:
+            progress(
+                "batch_prepared",
+                dataset.id,
+                {
+                    "ordinal": index + 1,
+                    "lower_date": str(lower) if lower else None,
+                    "upper_date": str(upper) if upper else None,
+                    "row_count": inserted[0],
+                    "duration_ms": duration,
+                    "memory_bytes": resources[0],
+                    "temporary_bytes": resources[1],
+                },
+            )

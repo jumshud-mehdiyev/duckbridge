@@ -10,14 +10,15 @@ from contextlib import contextmanager
 from dataclasses import replace
 from importlib.resources import files
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Literal
 from uuid import UUID, uuid4
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import psycopg
 import yaml
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
-from pydantic import Field, TypeAdapter, ValidationError
+from pydantic import Field, StringConstraints, TypeAdapter, ValidationError, model_validator
 
 from .config import (
     ID,
@@ -43,9 +44,60 @@ class ServingMapping(StrictModel):
     table_name: ID
 
 
+type WallTime = Annotated[str, StringConstraints(pattern=r"^(?:[01][0-9]|2[0-3]):[0-5][0-9]$")]
+type RetryCode = Literal[
+    "source_database_error",
+    "native_source_error",
+    "source_statement_timeout",
+    "source_elapsed_timeout",
+    "interrupted_run",
+]
+
+
+class Schedule(StrictModel):
+    timezone: str = "UTC"
+    window_start: WallTime | None = None
+    window_end: WallTime | None = None
+    enqueue_daily: bool = False
+    dependencies: list[ID] = Field(default_factory=list)
+    max_attempts: Annotated[int, Field(ge=1, le=10)] = 1
+    retry_interval_s: Annotated[int, Field(ge=1, le=86400)] = 300
+    retry_on: list[RetryCode] = Field(default_factory=list)
+    log_retention_days: Annotated[int, Field(ge=1, le=3650)] = 30
+
+    @model_validator(mode="after")
+    def check_policy(self) -> Schedule:
+        try:
+            ZoneInfo(self.timezone)
+        except (ValueError, ZoneInfoNotFoundError):
+            raise ValueError("invalid IANA timezone") from None
+        if (self.window_start is None) != (self.window_end is None):
+            raise ValueError("both window endpoints are required")
+        if self.window_start is not None and self.window_start == self.window_end:
+            raise ValueError("window endpoints must differ")
+        if self.enqueue_daily and self.window_start is None:
+            raise ValueError("daily scheduling requires a window")
+        if len(set(self.dependencies)) != len(self.dependencies):
+            raise ValueError("duplicate external dependency")
+        return self
+
+
+def schedule_for(pg: Connection, revision: UUID) -> Schedule:
+    row = pg.execute(
+        "SELECT schedule_options FROM duckbridge_meta.revision WHERE revision_id=%s", [revision]
+    ).fetchone()
+    if row is None:
+        raise RunError("metadata_revision_not_found")
+    try:
+        return Schedule.model_validate(row["schedule_options"])
+    except ValidationError:
+        raise ConfigError("invalid stored schedule policy") from None
+
+
 class PipelineOptions(StrictModel):
     order: Annotated[list[ID], Field(min_length=1)] | None = None
     serving: list[ServingMapping] = Field(default_factory=list)
+    schedule: Schedule = Field(default_factory=Schedule)
 
 
 def connect() -> Connection:
@@ -57,6 +109,7 @@ def connect() -> Connection:
         autocommit=True,
         row_factory=dict_row,
         connect_timeout=5,
+        tcp_user_timeout=5000,
         options="-c statement_timeout=15000 -c lock_timeout=5000 -c timezone=UTC",
     )
 
@@ -169,6 +222,8 @@ def revision_digest(config: Config, assets: dict[str, str], options: PipelineOpt
                 if extract[field] is None:
                     extract.pop(field)
     settings = options.model_dump()
+    if options.schedule == Schedule():
+        settings.pop("schedule")
     settings["serving"].sort(key=lambda row: (row["schema_name"], row["table_name"]))
     return hashlib.sha256(
         json.dumps([content, assets, settings], sort_keys=True).encode()
@@ -273,8 +328,8 @@ def import_revision(
         inserted = pg.execute(
             """
             INSERT INTO duckbridge_meta.revision
-                (revision_id,pipeline_key,digest,config_version,workspace_options,postgres_extension)
-            VALUES (%s,%s,%s,%s,%s,%s)
+                (revision_id,pipeline_key,digest,config_version,workspace_options,postgres_extension,schedule_options)
+            VALUES (%s,%s,%s,%s,%s,%s,%s)
             ON CONFLICT (pipeline_key,digest) DO NOTHING RETURNING revision_id
             """,
             [
@@ -286,6 +341,7 @@ def import_revision(
                 Jsonb(config.postgres_extension.model_dump())
                 if config.postgres_extension
                 else None,
+                Jsonb(options.schedule.model_dump()),
             ],
         ).fetchone()
         if not inserted:
@@ -455,6 +511,7 @@ def load_revision(pg: Connection, pipeline: str, revision: UUID | None = None) -
                         key,
                     )
                 ],
+                "schedule": meta["schedule_options"],
                 "serving": rows(
                     pg,
                     """

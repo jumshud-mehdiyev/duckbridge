@@ -3,17 +3,31 @@
 from __future__ import annotations
 
 import argparse
+import sys
 from pathlib import Path
 from uuid import UUID
 
-from .metadata import activate, connect, import_revision, load_revision, migrate
+from .metadata import activate, connect, import_revision, load_revision, migrate, schedule_for
 from .orchestration import execute, history, reconcile
+from .worker import enqueue, observe, submit_event, work_once
 
 
 def add_commands(commands: argparse._SubParsersAction, positive) -> None:
     metadata = commands.add_parser("metadata")
     operations = metadata.add_subparsers(dest="metadata_command", required=True)
     operations.add_parser("init")
+    worker = operations.add_parser("worker")
+    worker.add_argument("--pipeline", default=None)
+    submit = operations.add_parser("submit")
+    submit.add_argument("--pipeline", default="default")
+    submit.add_argument("--request-key", required=True)
+    submit.add_argument("--correlation")
+    event = operations.add_parser("event")
+    event.add_argument("--pipeline", default="default")
+    event.add_argument("--dependency", required=True)
+    event.add_argument("--event-id", required=True)
+    event.add_argument("--correlation", required=True)
+    event.add_argument("--outcome", required=True, choices=("success", "failure"))
     for name in ("import", "validate", "activate", "plan", "run", "reconcile", "history"):
         command = operations.add_parser(name)
         command.add_argument("--pipeline", default="default")
@@ -46,6 +60,7 @@ def dispatch(args: argparse.Namespace) -> tuple[int, dict]:
             return 0, {
                 "revision_id": revision,
                 "order": plan.order,
+                "schedule": schedule_for(pg, revision).model_dump(),
                 "datasets": [
                     {
                         "id": key,
@@ -58,7 +73,33 @@ def dispatch(args: argparse.Namespace) -> tuple[int, dict]:
             }
         if command == "history":
             return 0, {"runs": history(pg, args.pipeline, args.limit)}
-        operation = execute if command == "run" else reconcile
-        outcome = operation(pg, args.pipeline, args.request_key)
-        exit_code = {"SUCCESS": 0, "FAILED": 3}.get(outcome["state"], 5)
+        if command == "submit":
+            return 0, enqueue(pg, args.pipeline, args.request_key, args.correlation)
+        if command == "event":
+            return 0, submit_event(
+                pg,
+                args.pipeline,
+                args.dependency,
+                args.event_id,
+                args.correlation,
+                args.outcome == "success",
+            )
+        if command == "worker":
+            outcome = work_once(pg, args.pipeline)
+        elif command == "run":
+            outcome = execute(
+                pg,
+                args.pipeline,
+                args.request_key,
+                observer=lambda execution: observe(pg, execution),
+            )
+        else:
+            outcome = reconcile(pg, args.pipeline, args.request_key)
+        exit_code = {"SUCCESS": 0, "IDLE": 0, "FAILED": 3}.get(outcome["state"], 5)
         return exit_code, outcome
+
+
+def worker_main() -> int:
+    from .cli import main
+
+    return main(["metadata", "worker", *sys.argv[1:]])

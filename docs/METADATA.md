@@ -55,7 +55,7 @@ Composite foreign keys keep references in the same revision. Revisions are immut
 
 ## Claims, outcomes, and recovery
 
-Use a stable request key per logical invocation. A repeated key in the same pipeline returns the recorded attempt and pinned revision, even after activation changes. Use a new key only for an intentionally new attempt. The control plane does not automatically retry execution. A PostgreSQL session advisory lock serializes claims for this workspace, and the existing DuckDB writer lock remains authoritative for local writes. Both locks span claim, execution and finalization. If the PostgreSQL session drops while the worker still owns DuckDB, another claimant or reconciler cannot take over that workspace.
+Use a stable request key per logical invocation. A repeated key in the same pipeline returns the recorded attempt and pinned revision, even after activation changes. Use a new key only for an intentionally new attempt. Manual execution does not automatically retry. The optional worker can retry a queued request only after confirming a configured eligible failure. See [scheduling](SCHEDULING.md). A PostgreSQL session advisory lock serializes claims for this workspace, and the existing DuckDB writer lock remains authoritative for local writes. Both locks span claim, execution and finalization. If the PostgreSQL session drops while the worker still owns DuckDB, another claimant or reconciler cannot take over that workspace.
 
 | State | Evidence |
 | --- | --- |

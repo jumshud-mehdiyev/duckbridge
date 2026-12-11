@@ -3,8 +3,6 @@ from __future__ import annotations
 import time
 from collections.abc import Callable
 from datetime import UTC, datetime
-from pathlib import Path
-from tempfile import TemporaryDirectory
 from uuid import uuid4
 
 import duckdb
@@ -13,6 +11,7 @@ import psycopg
 from .config import Dataset, Plan, Rule, quote
 from .extract import extract
 from .native_extract import extract_native, literal, prepare_extension
+from .scratch import native_scratch
 from .storage import RunError, current_catalog, initialize, seal, writer
 from .strategies import apply_changes, date_transform, target_name
 
@@ -110,8 +109,7 @@ def preload_native(
     spec = dataset.extract
     extension = plan.postgres_extension
     assert spec is not None and extension is not None
-    with TemporaryDirectory(prefix="duckbridge-native-") as scratch:
-        directory = Path(scratch)
+    with native_scratch(plan.path) as (directory, lease_fd):
         extension_path = prepare_extension(extension, directory)
         artifact = directory / "candidate.duckdb"
         counts = extract_native(
@@ -122,6 +120,7 @@ def preload_native(
             dataset,
             plan.sources[spec.connection],
             plan.remote_queries.get(key),
+            lease_fd=lease_fd,
         )
         alias = f"native_{uuid4().hex}"
         db.execute(f"ATTACH {literal(str(artifact))} AS {alias} (READ_ONLY)")
@@ -152,6 +151,7 @@ def run_locked(
     run_id: str,
     *,
     before_commit: Callable[[], None] | None = None,
+    progress: Callable[[str, str, dict], None] | None = None,
 ) -> str:
     """Execute with exclusive workspace ownership already held by the caller."""
     started = time.monotonic()
@@ -183,6 +183,8 @@ def run_locked(
     try:
         for current in plan.order:
             if current in native:
+                if progress is not None:
+                    progress("step_started", current, {"phase": "native_extraction"})
                 phase = "extraction"
                 native_started = time.monotonic()
                 native_counts[current] = preload_native(db, plan, current, stages[current])
@@ -192,6 +194,8 @@ def run_locked(
         db.begin()
         transaction_started = True
         for current in plan.order:
+            if progress is not None:
+                progress("step_started", current, {"phase": "dataset"})
             dataset_started = time.monotonic()
             dataset = plan.datasets[current]
             stage = stages[current]
@@ -223,7 +227,14 @@ def run_locked(
                     phase = "transformation"
                     if dataset.date_batch is not None:
                         date_transform(
-                            db, catalog, stage, dataset, stages, plan.queries[current, ""], run_id
+                            db,
+                            catalog,
+                            stage,
+                            dataset,
+                            stages,
+                            plan.queries[current, ""],
+                            run_id,
+                            progress,
                         )
                     else:
                         transform(db, stage, dataset, stages, plan.queries[current, ""])
@@ -269,6 +280,17 @@ def run_locked(
                     failures.append(rule.id)
             if failures:
                 raise RunError("blocking_quality_failure")
+            if progress is not None:
+                progress(
+                    "step_prepared",
+                    current,
+                    {
+                        "row_count": rows,
+                        "streamed_count": streamed,
+                        "source_count": source_count,
+                        "duration_ms": dataset_metrics[-1][-1],
+                    },
+                )
         current = None
         phase = "publication"
         for key in plan.order:
@@ -315,6 +337,8 @@ def run_locked(
         if transaction_started:
             db.rollback()
         code = "run_cancelled" if isinstance(exc, KeyboardInterrupt) else diagnostic(exc, phase)
+        if progress is not None and current is not None:
+            progress("step_failed", current, {"diagnostic": code, "phase": phase})
         db.begin()
         try:
             record_metrics(db, catalog, dataset_metrics, rule_metrics)

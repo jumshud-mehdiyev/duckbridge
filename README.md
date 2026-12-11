@@ -57,6 +57,10 @@ Quality rule IDs are unique within each dataset:
 
 Use `duckbridge metadata` to initialize a PostgreSQL catalog, import and activate an immutable revision, preview the plan, run a pipeline by idempotency key, and reconcile a lost acknowledgment. Standalone YAML remains available. DuckDB records the publication receipt atomically with its tables, and PostgreSQL mirrors the receipt and step outcomes afterward. See the [metadata setup and recovery guide](docs/METADATA.md).
 
+## Scheduling and orchestration
+
+Submit an idempotent request with `duckbridge metadata submit` and run one polling cycle with `duckbridge-worker`. See the [scheduling guide](docs/SCHEDULING.md) for IANA windows, bounded retries, cron, systemd and optional Airflow submission.
+
 ## Advanced strategies
 
 Opt in to bounded INCREMENTAL upsert or append, STATIC_MUTABLE extraction, and DATE_BATCH transformation. Change extraction uses psycopg for the qualified snapshot and checkpoint path. See the [strategy contracts, examples, and recovery guide](docs/STRATEGIES.md).

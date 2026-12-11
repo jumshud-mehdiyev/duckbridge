@@ -26,10 +26,12 @@ def lookup(pg: Connection, pipeline: str, key: str) -> dict | None:
     return pg.execute(
         """
         SELECT e.run_id, e.revision_id, e.state, e.diagnostic, e.started_at, e.finished_at,
+               e.attempt_no, e.current_step,
                r.pipeline_key, r.request_key
         FROM duckbridge_meta.execution_request r JOIN duckbridge_meta.pipeline_execution e
         USING (request_id)
         WHERE r.pipeline_key=%s AND r.request_key=%s
+        ORDER BY e.attempt_no DESC LIMIT 1
         """,
         [pipeline, key],
     ).fetchone()
@@ -43,9 +45,17 @@ def identity(db: duckdb.DuckDBPyConnection) -> UUID:
     return row[0]
 
 
-def start(pg: Connection, pipeline: str, key: str, revision: UUID, workspace_id: UUID) -> dict:
+def start(
+    pg: Connection,
+    pipeline: str,
+    key: str,
+    revision: UUID,
+    workspace_id: UUID,
+    *,
+    queued_request: UUID | None = None,
+) -> dict:
     run_id = uuid4()
-    request_id = uuid4()
+    request_id = queued_request or uuid4()
     with pg.transaction():
         pg.execute(
             "UPDATE duckbridge_meta.workspace SET duckdb_id=%s WHERE duckdb_id IS NULL",
@@ -55,20 +65,25 @@ def start(pg: Connection, pipeline: str, key: str, revision: UUID, workspace_id:
         )
         if workspace(pg)["duckdb_id"] != workspace_id:
             raise RunError("workspace_identity_mismatch")
+        if queued_request is None:
+            inserted = pg.execute(
+                """
+                INSERT INTO duckbridge_meta.execution_request
+                    (request_id,pipeline_key,request_key,revision_id)
+                VALUES (%s,%s,%s,%s) ON CONFLICT DO NOTHING RETURNING request_id
+                """,
+                [request_id, pipeline, key, revision],
+            ).fetchone()
+            if inserted is None:
+                raise RunError("metadata_request_already_queued")
         pg.execute(
             """
-            INSERT INTO duckbridge_meta.execution_request
-                (request_id,pipeline_key,request_key,revision_id)
-            VALUES (%s,%s,%s,%s)
+            INSERT INTO duckbridge_meta.pipeline_execution
+                (run_id, request_id, revision_id, state, attempt_no)
+            SELECT %s,%s,%s,'RUNNING',COALESCE(max(attempt_no),0)+1
+            FROM duckbridge_meta.pipeline_execution WHERE request_id=%s
             """,
-            [request_id, pipeline, key, revision],
-        )
-        pg.execute(
-            """
-            INSERT INTO duckbridge_meta.pipeline_execution (run_id,request_id,revision_id,state)
-            VALUES (%s,%s,%s,'RUNNING')
-            """,
-            [run_id, request_id, revision],
+            [run_id, request_id, revision, request_id],
         )
         pg.execute(
             """
@@ -132,7 +147,7 @@ def finish_steps(
         pg.execute(
             """
             UPDATE duckbridge_meta.pipeline_execution
-            SET state=%s, diagnostic=%s, finished_at=clock_timestamp() WHERE run_id=%s
+            SET state=%s, diagnostic=%s, current_step=NULL, finished_at=clock_timestamp() WHERE run_id=%s
             """,
             ["SUCCESS" if published else "FAILED", local["diagnostic"], execution["run_id"]],
         )
@@ -204,7 +219,7 @@ def settle(pg: Connection, db: duckdb.DuckDBPyConnection, execution: dict, plan:
                 pg.execute(
                     """
                     UPDATE duckbridge_meta.pipeline_execution
-                    SET state='PARTIAL', diagnostic='step_finalization_pending' WHERE run_id=%s
+                    SET state='PARTIAL', current_step=NULL, diagnostic='step_finalization_pending' WHERE run_id=%s
                     """,
                     [run_id],
                 )
@@ -231,6 +246,7 @@ def execute(
     key: str,
     *,
     after_publication: Callable[[], None] | None = None,
+    observer: Callable[[dict], Callable] | None = None,
 ) -> dict:
     pipeline, key = pipeline_key(pipeline), request_key(key)
     existing = lookup(pg, pipeline, key)
@@ -240,61 +256,106 @@ def execute(
         existing = lookup(pg, pipeline, key)
         if existing:
             return existing
+        pending = pg.execute(
+            """
+            SELECT revision_id FROM duckbridge_meta.execution_request
+            WHERE pipeline_key=%s AND request_key=%s
+            """,
+            [pipeline, key],
+        ).fetchone()
+        if pending:
+            return {**pending, "state": "QUEUED", "pipeline_key": pipeline, "request_key": key}
         revision, plan = load_revision(pg, pipeline)
-        bound = workspace(pg)["duckdb_id"]
-        if bound is not None and not plan.path.is_file():
-            raise RunError("metadata_workspace_missing")
-        with writer(plan, native_import=bool(native_keys(plan))) as db:
-            if bound is not None and identity(db) != bound:
-                raise RunError("workspace_identity_mismatch")
-            initialize(db)
-            execution = start(pg, pipeline, key, revision, identity(db))
+        return execute_locked(
+            pg,
+            pipeline,
+            key,
+            revision,
+            plan,
+            after_publication=after_publication,
+            observer=observer,
+        )
+
+
+def execute_locked(
+    pg: Connection,
+    pipeline: str,
+    key: str,
+    revision: UUID,
+    plan: Plan,
+    *,
+    queued_request: UUID | None = None,
+    observer: Callable[[dict], Callable] | None = None,
+    after_publication: Callable[[], None] | None = None,
+) -> dict:
+    bound = workspace(pg)["duckdb_id"]
+    if bound is not None and not plan.path.is_file():
+        raise RunError("metadata_workspace_missing")
+    with writer(plan, native_import=bool(native_keys(plan))) as db:
+        if bound is not None and identity(db) != bound:
+            raise RunError("workspace_identity_mismatch")
+        initialize(db)
+        execution = start(pg, pipeline, key, revision, identity(db), queued_request=queued_request)
+        try:
             try:
-                try:
+                if observer is None:
                     run_locked(db, plan, execution["run_id"].hex)
-                except RunError:
-                    return settle(pg, db, execution, plan)
-                if after_publication is not None:
-                    after_publication()
+                else:
+                    run_locked(db, plan, execution["run_id"].hex, progress=observer(execution))
+            except RunError:
                 return settle(pg, db, execution, plan)
-            except (OSError, duckdb.Error, psycopg.Error):
-                # Do not inspect an ambiguous commit on the same connection.
-                return uncertain(pg, execution, "local_reconciliation_required")
+            if after_publication is not None:
+                after_publication()
+            return settle(pg, db, execution, plan)
+        except (OSError, duckdb.Error, psycopg.Error):
+            # Do not inspect an ambiguous commit on the same connection.
+            return uncertain(pg, execution, "local_reconciliation_required")
 
 
 def reconcile(pg: Connection, pipeline: str, key: str) -> dict:
     pipeline, key = pipeline_key(pipeline), request_key(key)
     with execution_claim(pg):
-        execution = lookup(pg, pipeline, key)
-        if execution is None:
-            raise RunError("metadata_request_not_found")
-        if execution["state"] in TERMINAL:
-            return execution
-        _, plan = load_revision(pg, pipeline, execution["revision_id"])
-        bound = workspace(pg)["duckdb_id"]
-        if not plan.path.is_file():
-            return uncertain(pg, execution, "metadata_workspace_missing")
-        try:
-            with writer(plan) as db:
-                if bound is None or identity(db) != bound:
-                    return uncertain(pg, execution, "workspace_identity_mismatch")
-                # Once both locks are held, a local running attempt is abandoned.
-                initialize(db)
-                return settle(pg, db, execution, plan)
-        except BusyError:
-            # A disconnected worker may still own the DuckDB lock.
-            raise
-        except (OSError, duckdb.Error, RunError):
-            return uncertain(pg, execution, "metadata_workspace_unavailable")
+        return reconcile_locked(pg, pipeline, key)
+
+
+def reconcile_locked(pg: Connection, pipeline: str, key: str) -> dict:
+    execution = lookup(pg, pipeline, key)
+    if execution is None:
+        raise RunError("metadata_request_not_found")
+    if execution["state"] in TERMINAL:
+        return execution
+    _, plan = load_revision(pg, pipeline, execution["revision_id"])
+    bound = workspace(pg)["duckdb_id"]
+    if not plan.path.is_file():
+        return uncertain(pg, execution, "metadata_workspace_missing")
+    try:
+        with writer(plan) as db:
+            if bound is None or identity(db) != bound:
+                return uncertain(pg, execution, "workspace_identity_mismatch")
+            # Once both locks are held, a local running attempt is abandoned.
+            initialize(db)
+            return settle(pg, db, execution, plan)
+    except BusyError:
+        # A disconnected worker may still own the DuckDB lock.
+        raise
+    except (OSError, duckdb.Error, RunError):
+        return uncertain(pg, execution, "metadata_workspace_unavailable")
 
 
 def history(pg: Connection, pipeline: str, limit: int) -> list[dict]:
     return pg.execute(
         """
         SELECT e.*,r.request_key,
+               (SELECT count(*) FROM duckbridge_meta.step_execution s
+                WHERE s.run_id=e.run_id AND s.state IN ('SUCCESS','PREPARED')) AS completed_steps,
                (SELECT jsonb_agg(to_jsonb(s) ORDER BY p.ordinal)
                 FROM duckbridge_meta.step_execution s JOIN duckbridge_meta.pipeline_step p
                 USING (revision_id,dataset_key) WHERE s.run_id=e.run_id) AS steps,
+               (SELECT jsonb_agg(to_jsonb(event) ORDER BY event.event_id)
+                FROM (SELECT event_id,dataset_key,event_kind,fields,observed_at
+                      FROM duckbridge_meta.execution_event event
+                      WHERE event.run_id=e.run_id ORDER BY event.event_id DESC LIMIT 20) event)
+                  AS recent_events,
                (SELECT to_jsonb(receipt) FROM duckbridge_meta.publication_receipt receipt
                 WHERE receipt.run_id=e.run_id) AS receipt
         FROM duckbridge_meta.pipeline_execution e JOIN duckbridge_meta.execution_request r
