@@ -127,7 +127,7 @@ python -m build --wheel
 bash tests/wheel-smoke.sh dist/*.whl
 ```
 
-The Cloud verification on Python 3.12.14 and PostgreSQL 15.20 passed 26 unit tests and 10 integration tests. It exercised identical reruns, blocking quality rollback, rollback after staging changed Gold data immediately before commit, recovery after writer termination, and separate-process reader and writer contention. A reader remained queryable after the runner exhausted its 250 ms file-open budget, and a new refresh succeeded after the reader closed.
+The original Phase 1 verification passed 26 unit tests and 10 integration tests. The native extraction increment passed 51 tests on Python 3.12.14 and PostgreSQL 15.20, including exact-snapshot, statement and elapsed timeouts, Ctrl-C, and abrupt runner termination. It exercised identical reruns, blocking quality rollback, rollback after staging changed Gold data immediately before commit, recovery after writer termination, and separate-process reader and writer contention. A reader remained queryable after the runner exhausted its 250 ms file-open budget, and a new refresh succeeded after the reader closed.
 
 The verification workflow also builds the pinned native test extension and exercises both native engines. Set `DUCKBRIDGE_TEST_POSTGRES_EXTENSION` to the reviewed local artifact to run those profiles and the native installed-wheel smoke. The integration profile skips when `DUCKBRIDGE_SYNTHETIC_DSN` is unset and requires the isolated Compose role and loopback database when set. The wheel smoke installs into a fresh environment outside the checkout and exercises all five CLI operations against the same fixture.
 

@@ -23,8 +23,8 @@ checkout duckdb/database-connector "$connector_commit" "$destination/postgres/da
 pq_library=$("$python_bin" - <<'PY'
 from pathlib import Path
 import duckdb
-import psycopg_binary
 from psycopg import pq
+import psycopg_binary
 assert duckdb.__version__ == "2.0.1" and pq.version() == 180007 and pq.__impl__ == "binary"
 package = Path(psycopg_binary.__file__).resolve().parent
 library, = (package.parent / "psycopg_binary.libs").glob("libpq-*.so*")
