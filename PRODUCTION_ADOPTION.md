@@ -27,7 +27,7 @@ DuckBridge publishes native DuckDB tables under one exclusive writer. The isolat
 
 Pause writers, triggers and PostgreSQL serving catalog changes. Reconcile attempts whose workspace and control database are available. Checkpoint and close DuckDB before backing up the file. Dump PostgreSQL metadata while both databases are quiescent. Record the workspace UUID and publication IDs, and keep the backup pair together. Restore to a staging location with correctly mapped permissions. Compare Gold, checkpoints, receipts and request history. A repeated logical request must return the original result. Retain uncertain outcomes when only one side can be restored.
 
-The disposable recovery drill restored a checkpointed DuckDB file and a PostgreSQL pg_dump into a new database. The restored request retained its run ID, 12 Gold rows and one native receipt, and replay created no publication. This covered a clean pair. Full-volume ENOSPC, point-in-time recovery and mismatched snapshots remain unqualified.
+The disposable recovery drill restored a checkpointed DuckDB file and a PostgreSQL pg_dump into a new database. The restored request retained its run ID, 12 Gold rows, one incremental checkpoint and one native receipt. Replay created no publication. This covered a clean pair. Full-volume ENOSPC, point-in-time recovery and mismatched snapshots remain unqualified.
 
 ## Evidence to carry forward
 

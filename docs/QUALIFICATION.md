@@ -19,10 +19,10 @@ The native worker stages a private file and imports it into the main workspace's
 ## Failure evidence
 
 - A real 32 MiB memory and zero-spill workload failed on a high-cardinality exact distinct query and retained 12 prior Gold rows and the original receipt.
-- A PostgreSQL login with a one-session limit rejected ETL while a fixture session occupied the slot. The native snapshot and receipt were unchanged.
+- A PostgreSQL login with a one-session limit rejected ETL while a fixture session occupied the slot. A separate loopback connection-refusal drill also retained 12 Gold rows, the incremental checkpoint and the receipt.
 - Subprocess termination at Raw and Silver phase entry preserved previous tables and publication markers. Workspace initialization classified the interrupted attempt as abandoned. Existing tests cover active native extraction termination, pre-commit failure, checkpoint rollback, metadata loss, lost commit acknowledgement and reader retry exhaustion. A kill at every internal execution point was not tested.
-- An injected PostgreSQL migration statement failure rolled back its DDL and left the ledger intact. A process kill during migration was not exercised.
-- A quiescent checkpointed DuckDB file and PostgreSQL dump were restored. A repeated request retained the original run ID, with 12 Gold rows and one native receipt. The restore fixture had no incremental checkpoint. Physical ENOSPC and mismatched backup pairs remain unqualified.
+- An injected PostgreSQL migration statement failure rolled back its DDL. A second drill killed the migrator while the database was executing a statement after CREATE TABLE. Once the abandoned PostgreSQL session closed, neither the table nor a migration ledger entry existed. Migrations 001–004 remained applied.
+- Restoring a quiescent DuckDB file and a PostgreSQL dump preserved all 12 Gold rows, one nonempty incremental checkpoint, and native and control receipts. Repeating the original request returned the same run ID and created no publication. Physical ENOSPC and mismatched backup pairs remain unqualified.
 
 ## Security and deployment
 
