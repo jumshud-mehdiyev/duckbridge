@@ -18,7 +18,7 @@ DuckBridge publishes native DuckDB tables under one exclusive writer. The isolat
 | Native extraction with the reviewed local artifact | Experimental | Pinned source build, explicit local opt-in and digest verification. |
 | Signed production native extension | Blocked | Cloud proxy rejected the extension endpoint. A compatible signed artifact and approved supply chain remain deployment prerequisites. The unsigned opt-in stays local and scoped to the helper. |
 | Local PostgreSQL Gold and scoped pooling | Qualified within tested conditions | PostgreSQL 15.20, FDW 2.0.2, libduckdb 2.0.1, read-only same-inode mount, cooperative sessions and the previously qualified PgBouncer modes. |
-| Guaranteed FDW lock release for arbitrary analysts | Blocked on stock FDW | The retention GUC is USERSET. A role default still permits an analyst override. A reviewed build using PGC_SUSET with retention off, or a constrained query interface without direct analyst SQL, would require separate qualification. |
+| Guaranteed FDW lock release for arbitrary analysts | Blocked on stock FDW | The retention GUC is USERSET. Tests observed the analyst override after an explicit parameter SET revocation. Role defaults likewise remain overridable. A reviewed build using PGC_SUSET with retention off, or a constrained query interface without direct analyst SQL, would require separate qualification. |
 | 50-million-row ETL and controlled cold-cache results | Blocked in this environment | Insufficient safe storage headroom and no cache reset. |
 | Production HA, shared-network storage, managed deployments, coordinated multi-store recovery | Experimental | Exercise the actual backup, mount, extension, pool and failure topology before adoption. |
 | Quack, Parquet and physical PostgreSQL Gold | Out of scope | Native DuckDB remains authoritative. |
@@ -28,6 +28,12 @@ DuckBridge publishes native DuckDB tables under one exclusive writer. The isolat
 Pause writers, triggers and PostgreSQL serving catalog changes. Reconcile attempts whose workspace and control database are available. Checkpoint and close DuckDB before backing up the file. Dump PostgreSQL metadata while both databases are quiescent. Record the workspace UUID and publication IDs, and keep the backup pair together. Restore to a staging location with correctly mapped permissions. Compare Gold, checkpoints, receipts and request history. A repeated logical request must return the original result. Retain uncertain outcomes when only one side can be restored.
 
 The disposable recovery drill restored a checkpointed DuckDB file and a PostgreSQL pg_dump into a new database. The restored request retained its run ID, 12 Gold rows and one native receipt, and replay created no publication. This covered a clean pair. Full-volume ENOSPC, point-in-time recovery and mismatched snapshots remain unqualified.
+
+## Evidence to carry forward
+
+At 1M heap rows, ATTACH completed in 2.46–2.83 seconds and vectorized psycopg in 7.84–7.89 seconds. At 10M generated rows the corresponding ranges were 19.91–24.22 seconds and 82.25–82.96 seconds. Exact Gold results matched. The 10M low-memory trial failed at the spill ceiling. Successful trials reached roughly 1.63 GiB process RSS, with about 119 MiB of sampled spill and 61 MiB of native scratch.
+
+DATE_BATCH took longer for the supported Silver projection and increased storage in the tested shape. A separate cardinality-checked pre-aggregation query preserved exact Gold results and is a candidate for workloads that share its many-to-one join contract. [Qualification measurements](docs/QUALIFICATION.md)
 
 ## Reproduce
 

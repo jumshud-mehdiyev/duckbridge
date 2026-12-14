@@ -188,15 +188,50 @@ def run_child(path):
         )
     closed = time.monotonic()
     latencies = []
-    with duckdb.connect(str(plan.path), read_only=True) as reader:
+    with duckdb.connect(
+        str(plan.path),
+        read_only=True,
+        config={
+            "threads": str(plan.workspace.threads),
+            "memory_limit": f"{plan.workspace.memory_mb}MiB",
+            "max_temp_directory_size": f"{plan.workspace.spill_mb}MiB",
+        },
+    ) as reader:
         for _ in range(15):
             lookup = time.perf_counter()
             assert reader.execute("SELECT * FROM gold.result WHERE bucket=17").fetchall()
             latencies.append((time.perf_counter() - lookup) * 1000)
+        baseline_start = time.perf_counter()
+        standard = reader.execute(f"""
+            WITH projected AS (SELECT * FROM silver.projected), dim AS (SELECT * FROM raw.dim)
+            SELECT * FROM ({plan.queries["result", ""]}) ORDER BY bucket
+        """).fetchall()
+        assert standard == exact
+        standard_ms = (time.perf_counter() - baseline_start) * 1000
+        # Reduce the fixture's many-to-one join before grouping. Validate the
+        # cardinality assumption before replacing COUNT(DISTINCT) with COUNT.
+        assert reader.execute("""
+            SELECT count(*) = count(DISTINCT customer) FROM raw.dim
+        """).fetchall() == [(True,)]
+        started_alt = time.perf_counter()
+        alternative = reader.execute("""
+            WITH per_customer AS (
+                SELECT customer, count(*) AS records, sum(amount) AS amount,
+                       sum(length(note)) AS note_chars
+                FROM silver.projected GROUP BY customer
+            )
+            SELECT bucket, CAST(sum(records) AS BIGINT), count(*), sum(amount), CAST(sum(note_chars) AS BIGINT)
+            FROM per_customer JOIN raw.dim USING (customer)
+            GROUP BY bucket ORDER BY bucket
+        """).fetchall()
+        assert alternative == exact
+        preaggregated_ms = (time.perf_counter() - started_alt) * 1000
     print(
         json.dumps(
             dict(
                 observed,
+                verified_standard_aggregation_ms=standard_ms,
+                verified_preaggregation_ms=preaggregated_ms,
                 native_gold_lookup_p50_ms=statistics.median(latencies),
                 native_gold_lookup_p95_ms=max(latencies),
                 duration_s=committed - started,
@@ -244,10 +279,14 @@ def pg_sample(pg):
     counters = pg.execute(
         "SELECT blks_read,blks_hit,temp_bytes FROM pg_stat_database WHERE datname=current_database()"
     ).fetchall()[0]
-    connections = pg.execute(
-        "SELECT count(*) FROM pg_stat_activity WHERE usename='duckbridge_reader' AND application_name='duckbridge_scale' AND datname=current_database()"
-    ).fetchall()[0][0]
-    return counters, connections
+    clients, parallel_workers = pg.execute("""
+        SELECT count(*) FILTER (WHERE backend_type='client backend'),
+               count(*) FILTER (WHERE backend_type='parallel worker')
+        FROM pg_stat_activity
+        WHERE usename='duckbridge_reader' AND application_name='duckbridge_scale'
+            AND datname=current_database()
+    """).fetchall()[0]
+    return counters, clients, parallel_workers
 
 
 def container_cpu(container):
@@ -266,28 +305,30 @@ def trial(pg, rows, root, path, container):
     )
     cpu = container_cpu(container)
     peaks = file_sizes(root)
-    source, connections = pg_sample(pg)
+    source, connections, parallel_workers = pg_sample(pg)
     with subprocess.Popen(
         [sys.executable, __file__, "--child", str(path)], env=env, stdout=subprocess.PIPE, text=True
     ) as job:
         while job.poll() is None:
             for key, size in file_sizes(root).items():
                 peaks[key] = max(peaks[key], size)
-            _, active = pg_sample(pg)
+            _, active, workers = pg_sample(pg)
             connections = max(connections, active)
+            parallel_workers = max(parallel_workers, workers)
             time.sleep(0.1)
         stdout, _ = job.communicate()
         if job.returncode:
             raise subprocess.CalledProcessError(job.returncode, job.args)
     result = json.loads(stdout)
-    after, _ = pg_sample(pg)
+    after, _, _ = pg_sample(pg)
     cpu_after = container_cpu(container)
     return {
         **result,
         "rows_per_second": rows / result["duration_s"],
         "sampled_file_bytes": peaks,
         "final_file_bytes": (root / "out.duckdb").stat().st_size,
-        "source_connections_sampled": connections,
+        "source_client_connections_sampled": connections,
+        "source_parallel_workers_sampled": parallel_workers,
         "source_container_cpu_s": None if cpu is None else (cpu_after - cpu) / 1e6,
         "source_database_delta": dict(
             zip(

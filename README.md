@@ -162,3 +162,5 @@ The runner defaults to three serial repetitions per case, reports elapsed time, 
 - Extraction is bounded by rows per fetch and by source timeouts. Individual rows can be large, database buffer memory is outside the Python batch budget, and the elapsed extraction guard checks between operations. DuckDB's memory setting does not cap the process RSS. A trusted DSN should specify a single server without multi-host failover.
 - A full refresh replaces configured tables. Remove obsolete tables explicitly during a controlled workspace change. Changing a published table's schema requires downstream coordination. Workspace initialization applies the additive catalog migration to v3.
 - CDC, automatic hard-delete detection for incremental sources, alternate storage, PostgreSQL Gold materialization, and Quack remain out of scope. See the optional [PostgreSQL Gold serving guide](docs/SERVING.md) and [scheduler guide](docs/SCHEDULING.md).
+
+See the [production adoption guide](PRODUCTION_ADOPTION.md) and [feature-freeze qualification](docs/QUALIFICATION.md) for end-to-end scale measurements, failure evidence, and deployment gates.
