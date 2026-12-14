@@ -254,47 +254,50 @@ def recover(pg: Connection) -> Outcome | None:
 
 
 def eligible_request(pg: Connection, selected: str | None, now: datetime) -> dict | None:
-    queue = pg.execute(
-        """
-        SELECT r.*, latest.state,latest.attempt_no,latest.diagnostic,latest.finished_at
-        FROM duckbridge_meta.execution_request r
-        JOIN duckbridge_meta.revision v USING (revision_id)
-        LEFT JOIN LATERAL (
-            SELECT state,attempt_no,diagnostic,finished_at
-            FROM duckbridge_meta.pipeline_execution e WHERE e.request_id=r.request_id
-            ORDER BY attempt_no DESC LIMIT 1
-        ) latest ON true
-        WHERE r.queued AND (%s::text IS NULL OR r.pipeline_key=%s)
-            AND (latest.state IS NULL OR (
-                latest.state='FAILED' AND
-                latest.attempt_no < COALESCE((v.schedule_options->>'max_attempts')::int,1) AND
-                (v.schedule_options->'retry_on') ? latest.diagnostic
-            ))
-        ORDER BY r.requested_at,r.request_id
-        """,
-        [selected, selected],
-    )
-    for row in queue:
-        policy = schedule_for(pg, row["revision_id"])
-        if window_day(policy, now) is None:
-            continue
-        if row["state"] == "FAILED" and (
-            row["diagnostic"] not in policy.retry_on
-            or row["finished_at"] is None
-            or now < row["finished_at"] + timedelta(seconds=policy.retry_interval_s)
-        ):
-            continue
-        if policy.dependencies:
-            successes = pg.execute(
-                """
-                SELECT DISTINCT dependency_key FROM duckbridge_meta.external_event
-                WHERE pipeline_key=%s AND correlation_key=%s AND succeeded
-                """,
-                [row["pipeline_key"], row["correlation_key"]],
-            ).fetchall()
-            if set(policy.dependencies) - {item["dependency_key"] for item in successes}:
+    # A backlog of requests outside their windows must not be buffered in Python.
+    with pg.transaction(), pg.cursor(name="duckbridge_eligible_requests") as queue:
+        queue.itersize = 100
+        queue.execute(
+            """
+            SELECT r.*, latest.state,latest.attempt_no,latest.diagnostic,latest.finished_at
+            FROM duckbridge_meta.execution_request r
+            JOIN duckbridge_meta.revision v USING (revision_id)
+            LEFT JOIN LATERAL (
+                SELECT state,attempt_no,diagnostic,finished_at
+                FROM duckbridge_meta.pipeline_execution e WHERE e.request_id=r.request_id
+                ORDER BY attempt_no DESC LIMIT 1
+            ) latest ON true
+            WHERE r.queued AND (%s::text IS NULL OR r.pipeline_key=%s)
+                AND (latest.state IS NULL OR (
+                    latest.state='FAILED' AND
+                    latest.attempt_no < COALESCE((v.schedule_options->>'max_attempts')::int,1) AND
+                    (v.schedule_options->'retry_on') ? latest.diagnostic
+                ))
+            ORDER BY r.requested_at,r.request_id
+            """,
+            [selected, selected],
+        )
+        for row in queue:
+            policy = schedule_for(pg, row["revision_id"])
+            if window_day(policy, now) is None:
                 continue
-        return row
+            if row["state"] == "FAILED" and (
+                row["diagnostic"] not in policy.retry_on
+                or row["finished_at"] is None
+                or now < row["finished_at"] + timedelta(seconds=policy.retry_interval_s)
+            ):
+                continue
+            if policy.dependencies:
+                successes = pg.execute(
+                    """
+                    SELECT DISTINCT dependency_key FROM duckbridge_meta.external_event
+                    WHERE pipeline_key=%s AND correlation_key=%s AND succeeded
+                    """,
+                    [row["pipeline_key"], row["correlation_key"]],
+                ).fetchall()
+                if set(policy.dependencies) - {item["dependency_key"] for item in successes}:
+                    continue
+            return row
     return None
 
 

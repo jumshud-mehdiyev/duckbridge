@@ -314,7 +314,10 @@ def test_reader_transactions_and_termination(serving: tuple[Path, str, str]) -> 
         reader.rollback()
         run(plan)
         assert reader.execute("SELECT count(*) FROM gold_api.sales").fetchone() == (12,)
-        # Upstream exposes a USERSET GUC. Show the retained lock even on an idle backend.
+        # Explicit parameter ACLs affect privileged settings but cannot make USERSET privileged.
+        admin.execute("SELECT fdw.duckdb_fdw_runtime_fingerprint()")
+        admin.execute('REVOKE SET ON PARAMETER "duckdb_fdw.keep_connection" FROM PUBLIC')
+        # The retained lock survives COMMIT on the idle backend.
         reader.execute("SET duckdb_fdw.keep_connection=on")
         reader.execute("SELECT count(*) FROM gold_api.sales")
         reader.commit()

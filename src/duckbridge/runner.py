@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import errno
 import time
 from collections.abc import Callable
 from datetime import UTC, datetime
@@ -48,7 +49,7 @@ def violations(
     else:
         assert query is not None
         cursor = db.execute(
-            f"WITH candidate AS (SELECT * FROM {stage}) SELECT * FROM (\n{query}\n)"
+            f"WITH candidate AS (SELECT * FROM {stage}) SELECT * FROM (\n{query}\n) LIMIT 2"
         )
         result = cursor.fetchmany(2)
         if (
@@ -95,7 +96,12 @@ def diagnostic(exc: Exception, phase: str) -> str:
         return "source_statement_timeout"
     if isinstance(exc, psycopg.Error):
         return "source_database_error"
+    if isinstance(exc, OSError) and exc.errno in {errno.ENOSPC, errno.EDQUOT}:
+        return "workspace_disk_exhausted"
     if isinstance(exc, duckdb.OutOfMemoryException):
+        # DuckDB uses the same exception for exhausted spill and memory budgets.
+        if "max_temp_directory_size" in str(exc):
+            return "workspace_spill_exhausted"
         return "workspace_memory_exhausted"
     return f"{phase}_failed"
 
@@ -279,6 +285,12 @@ def run_locked(
                 rule_metrics.append((run_id, current, rule.id, passed, rule.blocking, observed))
                 if not passed and rule.blocking:
                     failures.append(rule.id)
+            dataset_metrics[-1] = (
+                *dataset_metrics[-1][:-1],
+                round(
+                    (time.monotonic() - dataset_started + native_duration.get(current, 0)) * 1000
+                ),
+            )
             if failures:
                 raise RunError("blocking_quality_failure")
             if progress is not None:

@@ -6,8 +6,8 @@ import ctypes
 import hashlib
 import json
 import os
-import shutil
 import signal
+import stat
 import subprocess
 import sys
 from pathlib import Path
@@ -27,7 +27,20 @@ def prepare_extension(spec: PostgresExtension, directory: Path) -> Path:
     # Load only the copy we hashed, retaining the canonical extension entry-point name.
     target = directory / "postgres_scanner.duckdb_extension"
     try:
-        shutil.copyfile(spec.path, target)
+        descriptor = os.open(spec.path, os.O_RDONLY | os.O_NONBLOCK)
+        with os.fdopen(descriptor, "rb") as source:
+            info = os.fstat(source.fileno())
+            limit = 128 * 1024 * 1024
+            if not stat.S_ISREG(info.st_mode) or info.st_size > limit:
+                raise RunError("postgres_extension_invalid_file")
+            with target.open("xb") as output:
+                # Bound the copy even if another process appends after fstat.
+                remaining = limit + 1
+                while remaining and (block := source.read(min(1024 * 1024, remaining))):
+                    output.write(block)
+                    remaining -= len(block)
+                if not remaining:
+                    raise RunError("postgres_extension_invalid_file")
         with target.open("rb") as content:
             digest = hashlib.file_digest(content, "sha256").hexdigest()
     except OSError:

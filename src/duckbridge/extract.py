@@ -38,17 +38,15 @@ def extract_window(
         sql.SQL(", ").join(sql.Identifier(column.source) for column in dataset.columns), relation
     )
     changes = spec.changes
-    placeholders = ", ".join("?" for _ in dataset.columns)
-    insert = f"INSERT INTO {stage} VALUES ({placeholders})"
-
-    vector_insert = ""
-    if changes is not None:
-        arrays = ", ".join(f"unnest(?::{column.type}[])" for column in dataset.columns)
-        vector_insert = f"INSERT INTO {stage} SELECT {arrays}"
+    # Typed vectors preserve the existing target casts and avoid a DuckDB execute
+    # per row. Only the current cursor batch is transposed.
+    arrays = ", ".join(f"unnest(?::{column.type}[])" for column in dataset.columns)
+    insert = f"INSERT INTO {stage} SELECT {arrays}"
 
     with psycopg.connect(
         dsn,
         connect_timeout=source.connect_timeout_s,
+        tcp_user_timeout=source.statement_timeout_s * 1000,
         options=(
             f"-c statement_timeout={source.statement_timeout_s * 1000} "
             f"-c idle_in_transaction_session_timeout={source.idle_timeout_s * 1000} "
@@ -150,10 +148,7 @@ def extract_window(
                 batch = cursor.fetchmany(source.batch_size)
                 if not batch:
                     break
-                if changes is None:
-                    db.executemany(insert, batch)
-                else:
-                    db.execute(vector_insert, [list(column) for column in zip(*batch, strict=True)])
+                db.execute(insert, [list(column) for column in zip(*batch, strict=True)])
                 streamed += len(batch)
     if time.monotonic() >= deadline:
         raise RunError("source_elapsed_timeout")

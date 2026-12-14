@@ -636,3 +636,26 @@ def test_worker_metadata_outage_leaves_queued_request_unclaimed(
     assert not load_config(example).path.exists()
     with connect() as pg:
         assert work_once(pg)["state"] == "SUCCESS"
+
+
+def test_failed_migration_does_not_publish_ddl_or_ledger(
+    metadata_db: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from shutil import copytree
+
+    from duckbridge import metadata
+
+    root = tmp_path / "migrations-fixture"
+    copytree(metadata.files("duckbridge").joinpath("migrations"), root / "migrations")
+    (root / "migrations/005_failed.sql").write_text(
+        "CREATE TABLE duckbridge_meta.interrupted(i int); SELECT 1/0;"
+    )
+    with connect() as pg:
+        with monkeypatch.context() as patch:
+            patch.setattr(metadata, "files", lambda _: root)
+            with pytest.raises(psycopg.errors.DivisionByZero):
+                migrate(pg)
+        assert pg.execute(
+            "SELECT to_regclass('duckbridge_meta.interrupted') AS name"
+        ).fetchone() == {"name": None}
+        assert migrate(pg) == [1, 2, 3, 4]

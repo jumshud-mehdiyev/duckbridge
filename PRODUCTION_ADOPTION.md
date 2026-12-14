@@ -1,0 +1,44 @@
+# DuckBridge production adoption
+
+DuckBridge publishes native DuckDB tables under one exclusive writer. The isolated qualification used Linux amd64, Python 3.12, PostgreSQL 15.20 and DuckDB 2.0.1. Start with a synthetic mirror of the expected workload and set runtime, storage, contention and recovery budgets before scheduling production jobs.
+
+## Adoption order
+
+1. **Introduce atomic publications and stable request keys.** Stage and validate the publication group. Commit native tables, checkpoints and the append-only receipt together. Mirror the receipt into the control database after commit. During rollback, stop writers and restore a matched native and control snapshot. Confirm the older software understands the catalog and checkpoint formats before downgrading.
+2. **Use bounded psycopg streaming as the compatibility baseline.** Project explicit columns, apply typed inserts in batches, and set connection, statement and elapsed time budgets. EXACT adds a source count under the dataset's repeatable-read snapshot. Separate Raw datasets retain separate source snapshots. Revert an extraction engine by activating a new revision with the same columns and validated results.
+3. **Tune resource limits against the exact analytics workload.** Reserve space for live tables, WAL, scratch, native-file import and DuckDB spill. The DuckDB buffer limit does not cap process RSS. Keep joins and global distinct counts in STANDARD. Consider DATE_BATCH only for supported single-input projections when measurements support it.
+4. **Adopt the one-shot worker after rehearsing restore.** Use stable upstream correlation keys, exclusive claims and bounded retries for known diagnostic codes. Consult PARTIAL receipts before advancing the queue. To roll back scheduling, stop triggers, reconcile active attempts, and resume manual calls using the same request keys.
+5. **Pilot optional native extraction and serving separately.** Native extraction uses an isolated helper and a scratch handoff. Use explicit latency and availability budgets for FDW Gold. Favor narrow lookups and pushed summaries. To roll back serving, disable triggers and consumer grants, reconcile outstanding receipts, and retain native data and audit.
+
+## Qualification boundaries
+
+| Capability | Classification | Boundary |
+| --- | --- | --- |
+| Full refresh, checkpointed strategies, transactional publication, metadata, and one-shot orchestration | Qualified within tested conditions | Synthetic PostgreSQL 15 and local POSIX workspace. Typed extraction, exact results, rollback, retries and receipt reconciliation. |
+| Native extraction with the reviewed local artifact | Experimental | Pinned source build, explicit local opt-in and digest verification. |
+| Signed production native extension | Blocked | Cloud proxy rejected the extension endpoint. A compatible signed artifact and approved supply chain remain deployment prerequisites. The unsigned opt-in stays local and scoped to the helper. |
+| Local PostgreSQL Gold and scoped pooling | Qualified within tested conditions | PostgreSQL 15.20, FDW 2.0.2, libduckdb 2.0.1, read-only same-inode mount, cooperative sessions and the previously qualified PgBouncer modes. |
+| Guaranteed FDW lock release for arbitrary analysts | Blocked on stock FDW | The retention GUC is USERSET. A role default still permits an analyst override. A reviewed build using PGC_SUSET with retention off, or a constrained query interface without direct analyst SQL, would require separate qualification. |
+| 50-million-row ETL and controlled cold-cache results | Blocked in this environment | Insufficient safe storage headroom and no cache reset. |
+| Production HA, shared-network storage, managed deployments, coordinated multi-store recovery | Experimental | Exercise the actual backup, mount, extension, pool and failure topology before adoption. |
+| Quack, Parquet and physical PostgreSQL Gold | Out of scope | Native DuckDB remains authoritative. |
+
+## Recovery procedure
+
+Pause writers, triggers and PostgreSQL serving catalog changes. Reconcile attempts whose workspace and control database are available. Checkpoint and close DuckDB before backing up the file. Dump PostgreSQL metadata while both databases are quiescent. Record the workspace UUID and publication IDs, and keep the backup pair together. Restore to a staging location with correctly mapped permissions. Compare Gold, checkpoints, receipts and request history. A repeated logical request must return the original result. Retain uncertain outcomes when only one side can be restored.
+
+The disposable recovery drill restored a checkpointed DuckDB file and a PostgreSQL pg_dump into a new database. The restored request retained its run ID, 12 Gold rows and one native receipt, and replay created no publication. This covered a clean pair. Full-volume ENOSPC, point-in-time recovery and mismatched snapshots remain unqualified.
+
+## Reproduce
+
+Use a disposable synthetic Compose fixture. The benchmark generates and removes the qual schema.
+
+```bash
+source examples/synthetic/local-env.sh
+python examples/benchmark/qualification.py --rows 1000000 --source table \
+  --extension "$LOCAL_REVIEWED_EXTENSION" --repetitions 2 --date-batch
+python examples/benchmark/qualification.py --rows 10000000 --source view \
+  --extension "$LOCAL_REVIEWED_EXTENSION" --memory 1536 --spill 192 --repetitions 2
+```
+
+The fixture uses skewed keys, nullable decimals and notes, variable UTF-8 width, a separate dimension, an exact join, grouped sums and exact distinct customer counts. The full ordered Gold results are compared by digest. At 1M the facts are a PostgreSQL heap. At 10M a PostgreSQL view generates the facts, so the source I/O profiles differ. Each trial creates a fresh native file, and OS and PostgreSQL caches remain uncontrolled. See the separate [Gold serving benchmark](docs/SERVING.md) for reader latency and pushdown.

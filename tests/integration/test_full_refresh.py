@@ -11,6 +11,7 @@ from pathlib import Path
 import duckdb
 import psycopg
 import pytest
+import yaml
 from psycopg.conninfo import conninfo_to_dict
 
 from duckbridge.config import load_config
@@ -580,3 +581,107 @@ def test_native_exact_count_shares_snapshot_with_scan(
         finally:
             admin.execute("SELECT pg_advisory_unlock_all()")
             admin.execute("DROP TABLE synthetic.snapshot_probe")
+
+
+def test_exact_distinct_resource_exhaustion_preserves_publication(
+    example: Path, synthetic_postgres: str
+) -> None:
+    plan = load_config(example)
+    previous = run(plan)
+    cfg = yaml.safe_load(example.read_text())
+    cfg["workspace"].update(memory_mb=32, spill_mb=0, threads=1)
+    gold = next(dataset for dataset in cfg["datasets"] if dataset["layer"] == "gold")
+    gold["columns"] = [{"source": "n", "target": "n", "type": "BIGINT"}]
+    gold["rules"] = []
+    (relation,) = gold["depends_on"]
+    (example.parent / gold["sql"]).write_text(f"""
+        SELECT count(DISTINCT concat(q.customer_id, ':', r.i, ':', md5(r.i::VARCHAR))) AS n
+        FROM {relation} q CROSS JOIN range(1000000) r(i)
+    """)
+    example.write_text(yaml.safe_dump(cfg))
+    with pytest.raises(RunError, match="workspace_(memory|spill)_exhausted"):
+        run(load_config(example))
+    with duckdb.connect(str(plan.path), read_only=True) as db:
+        assert db.execute("SELECT run_id FROM ops.publication_receipts").fetchone() == (previous,)
+        assert db.execute("SELECT count(*) FROM gold.customer_sales").fetchone() == (12,)
+
+
+def test_source_connection_exhaustion_preserves_publication(
+    example: Path, synthetic_postgres: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from uuid import uuid4
+
+    from psycopg import sql
+    from psycopg.conninfo import make_conninfo
+
+    admin_secret = os.getenv("DUCKBRIDGE_ADMIN_PASSWORD")
+    if not admin_secret:
+        pytest.skip("isolated source administrator password required")
+    previous = run(load_config(example))
+    before = snapshot(example)
+    role = "limited_" + uuid4().hex
+    password = uuid4().hex
+    admin_dsn = make_conninfo(synthetic_postgres, user="postgres", password=admin_secret)
+    limited = make_conninfo(synthetic_postgres, user=role, password=password)
+    with psycopg.connect(admin_dsn, autocommit=True) as admin:
+        admin.execute(
+            sql.SQL("CREATE ROLE {} LOGIN PASSWORD {} CONNECTION LIMIT 1").format(
+                sql.Identifier(role), sql.Literal(password)
+            )
+        )
+        try:
+            admin.execute(sql.SQL("GRANT duckbridge_reader TO {}").format(sql.Identifier(role)))
+            with psycopg.connect(limited) as held:
+                assert held.execute("SELECT 1").fetchone() == (1,)
+                monkeypatch.setenv("DUCKBRIDGE_SYNTHETIC_DSN", limited)
+                with pytest.raises(RunError, match="source_database_error"):
+                    run(load_config(example))
+        finally:
+            admin.execute(sql.SQL("DROP ROLE {}").format(sql.Identifier(role)))
+    assert snapshot(example) == before
+    with duckdb.connect(str(load_config(example).path), read_only=True) as db:
+        assert db.execute("SELECT run_id FROM ops.publication_receipts").fetchone() == (previous,)
+
+
+@pytest.mark.parametrize("step", ["raw_customers", "silver_order_items"])
+def test_kill_at_dataset_phase_boundary_preserves_native_commit(
+    example: Path, synthetic_postgres: str, step: str
+) -> None:
+    from duckbridge.storage import initialize, writer
+
+    plan = load_config(example)
+    previous = run(plan)
+    before = snapshot(example)
+    completed = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import os
+import sys
+from pathlib import Path
+from duckbridge.config import load_config
+from duckbridge.runner import run_locked
+from duckbridge.storage import initialize, writer
+plan = load_config(Path(sys.argv[1]))
+def stop(kind, key, fields):
+    if kind == "step_started" and key == sys.argv[2]:
+        os._exit(67)
+with writer(plan) as db:
+    initialize(db)
+    run_locked(db, plan, "phase_failure", progress=stop)
+""",
+            str(example),
+            step,
+        ],
+        timeout=15,
+        check=False,
+    )
+    assert completed.returncode == 67
+    with writer(plan) as db:
+        initialize(db)
+        assert db.execute("SELECT run_id FROM ops.publication_receipts").fetchone() == (previous,)
+        assert db.execute(
+            "SELECT status FROM ops.runs WHERE run_id='phase_failure'"
+        ).fetchone() == ("abandoned",)
+    assert snapshot(example) == before
