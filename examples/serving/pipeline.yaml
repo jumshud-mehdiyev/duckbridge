@@ -1,0 +1,10 @@
+serving_target:
+  dsn_env: DUCKBRIDGE_SERVING_DSN
+  database_path: /workspace_ro/analytics.duckdb
+  reader_role: gold_reader
+serving:
+  - dataset: gold_customer_sales
+    server_ref: local_gold
+    schema_name: gold_api
+    table_name: customer_sales
+    allow_additive: false

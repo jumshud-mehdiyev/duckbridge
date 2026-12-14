@@ -3,17 +3,44 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import dataclass
 from uuid import UUID, uuid4
 
 import duckdb
 import psycopg
+from psycopg.types.json import Jsonb
 
 from .config import ConfigError, Plan
-from .metadata import Connection, execution_claim, load_revision, pipeline_key, workspace
+from .metadata import (
+    Connection,
+    PipelineOptions,
+    execution_claim,
+    load_revision,
+    pipeline_key,
+    revision_options,
+    workspace,
+)
 from .runner import native_keys, run_locked
-from .storage import BusyError, RunError, current_catalog, initialize, records, writer
+from .serving import GoldSnapshot, read_published, refresh, reserve
+from .storage import (
+    BusyError,
+    RunError,
+    current_catalog,
+    initialize,
+    open_writer,
+    records,
+    workspace_lock,
+)
 
 TERMINAL = {"SUCCESS", "FAILED"}
+
+
+@dataclass(frozen=True)
+class PendingServing:
+    execution: dict
+    options: PipelineOptions
+    workspace_id: UUID
+    schemas: GoldSnapshot
 
 
 def request_key(value: str) -> str:
@@ -26,7 +53,7 @@ def lookup(pg: Connection, pipeline: str, key: str) -> dict | None:
     return pg.execute(
         """
         SELECT e.run_id, e.revision_id, e.state, e.diagnostic, e.started_at, e.finished_at,
-               e.attempt_no, e.current_step,
+               e.attempt_no, e.current_step, e.serving_receipt,
                r.pipeline_key, r.request_key
         FROM duckbridge_meta.execution_request r JOIN duckbridge_meta.pipeline_execution e
         USING (request_id)
@@ -115,7 +142,14 @@ def uncertain(pg: Connection, execution: dict, code: str) -> dict:
 
 
 def finish_steps(
-    pg: Connection, execution: dict, plan: Plan, local: dict, metrics: dict, *, published: bool
+    pg: Connection,
+    execution: dict,
+    plan: Plan,
+    local: dict,
+    metrics: dict,
+    *,
+    published: bool,
+    serving: bool = False,
 ) -> None:
     with pg.transaction():
         for key in plan.order:
@@ -147,13 +181,26 @@ def finish_steps(
         pg.execute(
             """
             UPDATE duckbridge_meta.pipeline_execution
-            SET state=%s, diagnostic=%s, current_step=NULL, finished_at=clock_timestamp() WHERE run_id=%s
+            SET state=%s, diagnostic=%s, current_step=%s,
+                finished_at=CASE WHEN %s THEN NULL ELSE clock_timestamp() END WHERE run_id=%s
             """,
-            ["SUCCESS" if published else "FAILED", local["diagnostic"], execution["run_id"]],
+            [
+                "PARTIAL" if serving else ("SUCCESS" if published else "FAILED"),
+                "serving_pending" if serving else local["diagnostic"],
+                "@serving" if serving else None,
+                serving,
+                execution["run_id"],
+            ],
         )
 
 
-def settle(pg: Connection, db: duckdb.DuckDBPyConnection, execution: dict, plan: Plan) -> dict:
+def settle(
+    pg: Connection,
+    db: duckdb.DuckDBPyConnection,
+    execution: dict,
+    plan: Plan,
+    options: PipelineOptions,
+) -> dict | PendingServing:
     """Mirror durable evidence while the workspace is locked and no transaction is open."""
     run_id = execution["run_id"]
     catalog = current_catalog(db)
@@ -230,14 +277,75 @@ def settle(pg: Connection, db: duckdb.DuckDBPyConnection, execution: dict, plan:
             return uncertain(pg, execution, "publication_step_evidence_missing")
     elif execution["state"] == "PARTIAL" or local["status"] not in {"failed", "abandoned"}:
         return uncertain(pg, execution, "publication_outcome_unverified")
+    serving = bool(receipts) and options.serving_target is not None
     try:
-        finish_steps(pg, execution, plan, local, metrics, published=bool(receipts))
+        finish_steps(pg, execution, plan, local, metrics, published=bool(receipts), serving=serving)
+        if serving:
+            try:
+                schemas = read_published(db, plan, options, run_id.hex)
+            except RunError as exc:
+                return uncertain(pg, execution, str(exc))
+            return PendingServing(execution, options, identity(db), schemas)
         result = lookup(pg, execution["pipeline_key"], execution["request_key"])
     except psycopg.Error:
         # The final transaction may have committed before losing its acknowledgment.
         return uncertain(pg, execution, "metadata_finalization_pending")
     assert result is not None
     return result
+
+
+def finish_serving(pg: Connection, plan: Plan, outcome: dict | PendingServing) -> dict:
+    if not isinstance(outcome, PendingServing):
+        return outcome
+    execution = {**outcome.execution, "current_step": "@serving"}
+    try:
+        receipt = refresh(plan, outcome.options, outcome.workspace_id, outcome.schemas)
+    except RunError as exc:
+        return uncertain(pg, execution, str(exc))
+    try:
+        pg.execute(
+            """
+            UPDATE duckbridge_meta.pipeline_execution
+            SET state='SUCCESS', diagnostic=NULL, current_step=NULL, finished_at=clock_timestamp(),
+                serving_receipt=%s
+            WHERE run_id=%s AND state='PARTIAL'
+        """,
+            [Jsonb(receipt), execution["run_id"]],
+        )
+        result = lookup(pg, execution["pipeline_key"], execution["request_key"])
+    except psycopg.Error:
+        return uncertain(pg, execution, "serving_finalization_pending")
+    assert result is not None
+    return result
+
+
+def serve_current(
+    pg: Connection, pipeline: str, revision: UUID | None, *, validate_only: bool
+) -> dict:
+    with execution_claim(pg):
+        key, plan = load_revision(pg, pipeline, revision)
+        options = revision_options(pg, key)
+        if options.serving_target is None:
+            raise RunError("serving_target_unconfigured")
+        bound = workspace(pg)["duckdb_id"]
+        with workspace_lock(plan.path):
+            if not plan.path.is_file():
+                raise RunError("metadata_workspace_missing")
+            with open_writer(plan) as db:
+                workspace_id = identity(db)
+                if bound is not None and bound != workspace_id:
+                    raise RunError("workspace_identity_mismatch")
+                schemas = read_published(db, plan, options)
+                if not validate_only:
+                    initialize(db)
+                    db.begin()
+                    try:
+                        reserve(db, plan, options)
+                        db.commit()
+                    except BaseException:
+                        db.rollback()
+                        raise
+            return refresh(plan, options, workspace_id, schemas, validate_only=validate_only)
 
 
 def execute(
@@ -265,6 +373,14 @@ def execute(
         ).fetchone()
         if pending:
             return {**pending, "state": "QUEUED", "pipeline_key": pipeline, "request_key": key}
+        # Keep the Gold revision available for pending serving reconciliation.
+        if pg.execute("""
+            SELECT 1 FROM duckbridge_meta.pipeline_execution e
+            JOIN duckbridge_meta.revision r USING (revision_id)
+            WHERE e.state IN ('RUNNING','UNCERTAIN','PARTIAL') AND r.serving_target IS NOT NULL
+            LIMIT 1
+        """).fetchone():
+            raise RunError("serving_reconciliation_required")
         revision, plan = load_revision(pg, pipeline)
         return execute_locked(
             pg,
@@ -291,25 +407,39 @@ def execute_locked(
     bound = workspace(pg)["duckdb_id"]
     if bound is not None and not plan.path.is_file():
         raise RunError("metadata_workspace_missing")
-    with writer(plan, native_import=bool(native_keys(plan))) as db:
-        if bound is not None and identity(db) != bound:
-            raise RunError("workspace_identity_mismatch")
-        initialize(db)
-        execution = start(pg, pipeline, key, revision, identity(db), queued_request=queued_request)
-        try:
+    options = revision_options(pg, revision)
+    with workspace_lock(plan.path):
+        with open_writer(plan, native_import=bool(native_keys(plan))) as db:
+            if bound is not None and identity(db) != bound:
+                raise RunError("workspace_identity_mismatch")
+            initialize(db)
+            execution = start(
+                pg, pipeline, key, revision, identity(db), queued_request=queued_request
+            )
+
+            def reserve_gold() -> None:
+                reserve(db, plan, options)
+
             try:
-                if observer is None:
-                    run_locked(db, plan, execution["run_id"].hex)
+                try:
+                    run_id = execution["run_id"].hex
+                    progress = observer(execution) if observer is not None else None
+                    if options.serving_target is not None:
+                        run_locked(db, plan, run_id, before_commit=reserve_gold, progress=progress)
+                    elif progress is not None:
+                        run_locked(db, plan, run_id, progress=progress)
+                    else:
+                        run_locked(db, plan, run_id)
+                except RunError:
+                    pass
                 else:
-                    run_locked(db, plan, execution["run_id"].hex, progress=observer(execution))
-            except RunError:
-                return settle(pg, db, execution, plan)
-            if after_publication is not None:
-                after_publication()
-            return settle(pg, db, execution, plan)
-        except (OSError, duckdb.Error, psycopg.Error):
-            # Do not inspect an ambiguous commit on the same connection.
-            return uncertain(pg, execution, "local_reconciliation_required")
+                    if after_publication is not None:
+                        after_publication()
+                outcome = settle(pg, db, execution, plan, options)
+            except (OSError, duckdb.Error, psycopg.Error):
+                # Do not inspect an ambiguous commit on the same connection.
+                return uncertain(pg, execution, "local_reconciliation_required")
+        return finish_serving(pg, plan, outcome)
 
 
 def reconcile(pg: Connection, pipeline: str, key: str) -> dict:
@@ -328,13 +458,16 @@ def reconcile_locked(pg: Connection, pipeline: str, key: str) -> dict:
     bound = workspace(pg)["duckdb_id"]
     if not plan.path.is_file():
         return uncertain(pg, execution, "metadata_workspace_missing")
+    options = revision_options(pg, execution["revision_id"])
     try:
-        with writer(plan) as db:
-            if bound is None or identity(db) != bound:
-                return uncertain(pg, execution, "workspace_identity_mismatch")
-            # Once both locks are held, a local running attempt is abandoned.
-            initialize(db)
-            return settle(pg, db, execution, plan)
+        with workspace_lock(plan.path):
+            with open_writer(plan) as db:
+                if bound is None or identity(db) != bound:
+                    return uncertain(pg, execution, "workspace_identity_mismatch")
+                # Once both locks are held, a local running attempt is abandoned.
+                initialize(db)
+                outcome = settle(pg, db, execution, plan, options)
+            return finish_serving(pg, plan, outcome)
     except BusyError:
         # A disconnected worker may still own the DuckDB lock.
         raise

@@ -18,7 +18,7 @@ flowchart LR
     end
     E --> R
     C --> D[Native readers outside the ETL window]
-    D -. Candidate read-only access .-> F[Optional PostgreSQL serving]
+    D -. Optional read-only access .-> F[Optional PostgreSQL serving]
 ~~~
 
 ## Proposed repository layout
@@ -54,7 +54,7 @@ Use strict YAML parsing and typed validation. Reject unknown fields, duplicate I
 
 ### Implemented PostgreSQL control plane
 
-One PostgreSQL schema stores source and dataset revisions, named pipelines, ordered steps, serving descriptors, and execution state for one local workspace. YAML import and PostgreSQL execution share the config compiler and dependency planner. An execution pins its revision, including SQL assets. Native DuckDB remains authoritative for publication. It writes an append-only receipt atomically with table replacements. A PostgreSQL session claim and the local writer lock guard reconciliation. A durable receipt can settle an interrupted acknowledgment after the current publication markers have advanced. See the [metadata schema and workflow](METADATA.md).
+One PostgreSQL schema stores source and dataset revisions, named pipelines, ordered steps, serving mappings, and execution state for one local workspace. YAML import and PostgreSQL execution share the config compiler and dependency planner. An execution pins its revision, including SQL assets. Native DuckDB remains authoritative for publication. It writes an append-only receipt atomically with table replacements. A PostgreSQL session claim and the local writer lock guard reconciliation. A durable receipt can settle an interrupted acknowledgment after the current publication markers have advanced. See the [metadata schema and workflow](METADATA.md).
 
 ## Extraction and layers
 
@@ -124,7 +124,7 @@ Provide CLI operations for `config validate`, `plan`, `init`, `migrate`, `run`, 
 
 Use a single local runner and a single DuckDB catalog. Open the file for writing after acquiring the workspace lock and before contacting any source. A second pipeline invocation returns busy. When an unexpected analytical reader holds a DuckDB file lock, retry the open with bounded backoff within the run deadline. Exit busy if the file remains locked. Never terminate an analytical session or change published data or checkpoints because of a lock conflict. Log the workspace, lock category, elapsed wait and retry count without credentials. Close all DuckDB handles before releasing writer ownership.
 
-Run separate analytical processes in read-only mode while ETL is idle. Multiple read-only processes may coexist subject to the pinned engine and adapter behavior. Native Gold is read at stable table names after the writer closes. Optional PostgreSQL serving reads the same native file and must pass its own qualification. The runner has no adapter configuration, storage backend interface, separate activation step or server process. DuckDB owns the data and checkpoint transaction. Source PostgreSQL snapshots are read-only and independent.
+Run separate analytical processes in read-only mode while ETL is idle. Multiple read-only processes may coexist subject to the pinned engine and adapter behavior. Native Gold is read at stable table names after the writer closes. Optional PostgreSQL serving connects to the same native file using a separately installed, pinned FDW. Metadata applies catalog effects after native publication and reconciles partial results. The runner enforces native schema guards without connecting to the serving database. See [Gold serving](SERVING.md). DuckDB owns the data and checkpoint transaction. Source PostgreSQL snapshots are read-only and independent.
 
 ## Evolution and operational contracts
 

@@ -7,7 +7,7 @@
 | Versioned YAML and trusted SQL | Adopt | Typed metadata and a deterministic DAG support repeatable runs and straightforward Git review. |
 | Bounded-lateness incremental upserts | Adopt for Phase 2 | Replay a bounded window and apply keyed changes. Use explicit tombstones or a complete refresh for deletes. Sources outside the cursor contract need full refresh or a future change feed. |
 | Scheduler-neutral CLI | Adopt | Cron or a system timer can run the CLI. Airflow can invoke the same entry point as an optional integration. |
-| Direct PostgreSQL access to native Gold | Unqualified product objective | Qualify independently in a synthetic environment. A serving deployment must leave the core unchanged and store no second persistent Gold dataset. |
+| Direct PostgreSQL access to native Gold | Opt-in local qualification | PostgreSQL 15 and duckdb_fdw 2.0.2 linked against libduckdb 2.0.1 query the native Gold file. See [Gold serving](SERVING.md) for verified behavior and deployment limits. |
 
 ## Native Gold serving candidates
 

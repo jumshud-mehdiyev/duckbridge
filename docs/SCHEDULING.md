@@ -15,7 +15,7 @@ duckbridge metadata activate --pipeline synthetic --revision "$revision"
 duckbridge metadata history --pipeline synthetic
 ```
 
-Set `revision` to the UUID returned by import. The plan lists dependency-validated steps and the revision's scheduling policy. Each pipeline retains one DuckDB publication group. Stored serving mappings describe intended destinations and have no execution effect in this release.
+Set `revision` to the UUID returned by import. The plan lists dependency-validated steps and the revision's scheduling policy. Each pipeline retains one DuckDB publication group. Revisions with a serving target also require verified catalog effects after DuckDB publication. The worker reconciles a serving PARTIAL outcome without re-extracting. See [Gold serving](SERVING.md).
 
 For an immediate manual execution, use `duckbridge metadata run --pipeline synthetic --request-key manual-001`. This explicitly bypasses schedule and dependency checks. Existing queued keys return their recorded state. To use the normal eligibility policy, submit a request and poll a worker:
 

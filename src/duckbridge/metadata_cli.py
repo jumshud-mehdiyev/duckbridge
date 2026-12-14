@@ -7,8 +7,16 @@ import sys
 from pathlib import Path
 from uuid import UUID
 
-from .metadata import activate, connect, import_revision, load_revision, migrate, schedule_for
-from .orchestration import execute, history, reconcile
+from .metadata import (
+    activate,
+    connect,
+    import_revision,
+    load_revision,
+    migrate,
+    revision_options,
+    schedule_for,
+)
+from .orchestration import execute, history, reconcile, serve_current
 from .worker import enqueue, observe, submit_event, work_once
 
 
@@ -16,6 +24,11 @@ def add_commands(commands: argparse._SubParsersAction, positive) -> None:
     metadata = commands.add_parser("metadata")
     operations = metadata.add_subparsers(dest="metadata_command", required=True)
     operations.add_parser("init")
+    serving = operations.add_parser("serving").add_subparsers(dest="serving_command", required=True)
+    for name in ("refresh", "validate"):
+        command = serving.add_parser(name)
+        command.add_argument("--pipeline", default="default")
+        command.add_argument("--revision", type=UUID)
     worker = operations.add_parser("worker")
     worker.add_argument("--pipeline", default=None)
     submit = operations.add_parser("submit")
@@ -47,6 +60,11 @@ def dispatch(args: argparse.Namespace) -> tuple[int, dict]:
         command = args.metadata_command
         if command == "init":
             return 0, {"status": "initialized", "migrations": migrate(pg)}
+        if command == "serving":
+            result = serve_current(
+                pg, args.pipeline, args.revision, validate_only=args.serving_command == "validate"
+            )
+            return 0, result
         if command == "import":
             revision = import_revision(pg, args.file, args.pipeline, args.pipeline_options)
             return 0, {"status": "imported", "revision_id": revision}
@@ -60,6 +78,7 @@ def dispatch(args: argparse.Namespace) -> tuple[int, dict]:
             return 0, {
                 "revision_id": revision,
                 "order": plan.order,
+                "serving": [m.model_dump() for m in revision_options(pg, revision).serving],
                 "schedule": schedule_for(pg, revision).model_dump(),
                 "datasets": [
                     {

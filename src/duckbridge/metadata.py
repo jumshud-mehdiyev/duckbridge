@@ -42,6 +42,24 @@ class ServingMapping(StrictModel):
     server_ref: ID
     schema_name: ID
     table_name: ID
+    allow_additive: bool = False
+
+
+class ServingTarget(StrictModel):
+    dsn_env: Annotated[str, StringConstraints(pattern=r"^[A-Z_][A-Z0-9_]*$")]
+    database_path: str
+    reader_role: ID
+
+    @model_validator(mode="after")
+    def check_path(self) -> ServingTarget:
+        path = Path(self.database_path)
+        if (
+            not path.is_absolute()
+            or ".." in path.parts
+            or any(ord(c) < 32 for c in self.database_path)
+        ):
+            raise ValueError("expected a local absolute serving database path")
+        return self
 
 
 type WallTime = Annotated[str, StringConstraints(pattern=r"^(?:[01][0-9]|2[0-3]):[0-5][0-9]$")]
@@ -98,6 +116,7 @@ class PipelineOptions(StrictModel):
     order: Annotated[list[ID], Field(min_length=1)] | None = None
     serving: list[ServingMapping] = Field(default_factory=list)
     schedule: Schedule = Field(default_factory=Schedule)
+    serving_target: ServingTarget | None = None
 
 
 def connect() -> Connection:
@@ -188,6 +207,8 @@ def validate_options(plan: Plan, options: PipelineOptions) -> tuple[str, ...]:
         if set(plan.datasets[key].depends_on) - seen:
             raise ConfigError("pipeline order violates dataset dependencies")
         seen.add(key)
+    if options.serving_target is not None and not options.serving:
+        raise ConfigError("serving target requires Gold mappings")
     destinations: set[tuple[str, str]] = set()
     for mapping in options.serving:
         dataset = plan.datasets.get(mapping.dataset)
@@ -224,6 +245,11 @@ def revision_digest(config: Config, assets: dict[str, str], options: PipelineOpt
     settings = options.model_dump()
     if options.schedule == Schedule():
         settings.pop("schedule")
+    if options.serving_target is None:
+        settings.pop("serving_target")
+    for mapping in settings["serving"]:
+        if not mapping["allow_additive"]:
+            mapping.pop("allow_additive")
     settings["serving"].sort(key=lambda row: (row["schema_name"], row["table_name"]))
     return hashlib.sha256(
         json.dumps([content, assets, settings], sort_keys=True).encode()
@@ -328,8 +354,8 @@ def import_revision(
         inserted = pg.execute(
             """
             INSERT INTO duckbridge_meta.revision
-                (revision_id,pipeline_key,digest,config_version,workspace_options,postgres_extension,schedule_options)
-            VALUES (%s,%s,%s,%s,%s,%s,%s)
+                (revision_id,pipeline_key,digest,config_version,workspace_options,postgres_extension,schedule_options,serving_target)
+            VALUES (%s,%s,%s,%s,%s,%s,%s,%s)
             ON CONFLICT (pipeline_key,digest) DO NOTHING RETURNING revision_id
             """,
             [
@@ -342,6 +368,7 @@ def import_revision(
                 if config.postgres_extension
                 else None,
                 Jsonb(options.schedule.model_dump()),
+                Jsonb(options.serving_target.model_dump()) if options.serving_target else None,
             ],
         ).fetchone()
         if not inserted:
@@ -375,13 +402,14 @@ def import_revision(
             )
         for mapping in options.serving:
             pg.execute(
-                "INSERT INTO duckbridge_meta.serving_mapping VALUES (%s,%s,%s,%s,%s)",
+                "INSERT INTO duckbridge_meta.serving_mapping VALUES (%s,%s,%s,%s,%s,%s)",
                 [
                     proposed,
                     mapping.dataset,
                     mapping.server_ref,
                     mapping.schema_name,
                     mapping.table_name,
+                    mapping.allow_additive,
                 ],
             )
     return proposed
@@ -498,7 +526,25 @@ def load_revision(pg: Connection, pipeline: str, revision: UUID | None = None) -
                 "datasets": list(datasets.values()),
             }
         )
-        options = PipelineOptions.model_validate(
+        options = revision_options(pg, key, meta)
+    except ValidationError:
+        raise ConfigError("stored revision schema invalid") from None
+    digest = revision_digest(config, assets, options)
+    if digest != meta["digest"]:
+        raise RunError("metadata_revision_digest_mismatch")
+    plan = compile_config(config, Path(config.workspace.path).parent, digest, assets)
+    return key, replace(plan, order=validate_options(plan, options))
+
+
+def revision_options(pg: Connection, key: UUID, meta: dict | None = None) -> PipelineOptions:
+    if meta is None:
+        meta = pg.execute(
+            "SELECT * FROM duckbridge_meta.revision WHERE revision_id=%s", [key]
+        ).fetchone()
+    if meta is None:
+        raise RunError("metadata_revision_not_found")
+    try:
+        return PipelineOptions.model_validate(
             {
                 "order": [
                     row["dataset_key"]
@@ -512,10 +558,11 @@ def load_revision(pg: Connection, pipeline: str, revision: UUID | None = None) -
                     )
                 ],
                 "schedule": meta["schedule_options"],
+                "serving_target": meta["serving_target"],
                 "serving": rows(
                     pg,
                     """
-                SELECT dataset_key AS dataset,server_ref,schema_name,table_name
+                SELECT dataset_key AS dataset,server_ref,schema_name,table_name,allow_additive
                 FROM duckbridge_meta.serving_mapping WHERE revision_id=%s ORDER BY schema_name,table_name
                 """,
                     key,
@@ -523,12 +570,7 @@ def load_revision(pg: Connection, pipeline: str, revision: UUID | None = None) -
             }
         )
     except ValidationError:
-        raise ConfigError("stored revision schema invalid") from None
-    digest = revision_digest(config, assets, options)
-    if digest != meta["digest"]:
-        raise RunError("metadata_revision_digest_mismatch")
-    plan = compile_config(config, Path(config.workspace.path).parent, digest, assets)
-    return key, replace(plan, order=validate_options(plan, options))
+        raise ConfigError("stored pipeline options invalid") from None
 
 
 def activate(pg: Connection, pipeline: str, revision: UUID) -> UUID:

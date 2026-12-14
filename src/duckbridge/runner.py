@@ -12,6 +12,7 @@ from .config import Dataset, Plan, Rule, quote
 from .extract import extract
 from .native_extract import extract_native, literal, prepare_extension
 from .scratch import native_scratch
+from .serving_contract import protect, published_gold
 from .storage import RunError, current_catalog, initialize, seal, writer
 from .strategies import apply_changes, date_transform, target_name
 
@@ -316,6 +317,7 @@ def run_locked(
                 """,
                 [dataset.layer, dataset.table, key, run_id],
             )
+        protect(db, published_gold(plan))
         record_metrics(db, catalog, dataset_metrics, rule_metrics)
         db.execute(
             f"""

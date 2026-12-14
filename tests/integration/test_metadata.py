@@ -41,7 +41,7 @@ def metadata_db(monkeypatch: pytest.MonkeyPatch) -> Iterator[str]:
         monkeypatch.setenv("DUCKBRIDGE_METADATA_DSN", metadata)
         try:
             with connect() as pg:
-                assert migrate(pg) == migrate(pg) == [1, 2, 3]
+                assert migrate(pg) == migrate(pg) == [1, 2, 3, 4]
             yield admin_dsn
         finally:
             admin.execute(sql.SQL("DROP DATABASE {} WITH (FORCE)").format(sql.Identifier(database)))
@@ -315,7 +315,7 @@ def test_version_one_workspace_receives_additive_receipt_migration(
         db.execute("INSERT INTO ops.catalog VALUES (1)")
     run(plan)
     with duckdb.connect(str(plan.path), read_only=True) as db:
-        assert db.execute("SELECT version FROM ops.catalog").fetchone() == (3,)
+        assert db.execute("SELECT version FROM ops.catalog").fetchone() == (4,)
     assert receipt_count(example) == 1
 
 

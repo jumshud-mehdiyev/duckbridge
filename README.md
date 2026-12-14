@@ -25,7 +25,7 @@ Every command takes `--config PATH` before its subcommand. Commands write JSON t
 | --- | --- |
 | `config validate` | Validate YAML fields, identifiers, mappings, dependencies, and SQL inputs locally. |
 | `plan` | Show the complete DAG in deterministic topological order. Lexicographic order breaks ties within each ready batch. |
-| `init` | Create the local file and initialize catalog version 1 under the writer lock. |
+| `init` | Create the local file and initialize the native catalog under the writer lock. |
 | `run` | Initialize if needed, refresh every configured dataset, and atomically publish the results. |
 | `history` | Read run status, timestamps, duration, digests, engine versions, dataset counts, and rule results. |
 
@@ -161,4 +161,4 @@ The runner defaults to three serial repetitions per case, reports elapsed time, 
 - PostgreSQL 15.20 and Linux local filesystem behavior are qualified by the synthetic test suite. Cross-database snapshot consistency, shared filesystems, additional OS or server versions, backup/restore drills, and production-scale resource qualification require separate validation.
 - Extraction is bounded by rows per fetch and by source timeouts. Individual rows can be large, database buffer memory is outside the Python batch budget, and the elapsed extraction guard checks between operations. DuckDB's memory setting does not cap the process RSS. A trusted DSN should specify a single server without multi-host failover.
 - A full refresh replaces configured tables. Remove obsolete tables explicitly during a controlled workspace change. Changing a published table's schema requires downstream coordination. Workspace initialization applies the additive catalog migration to v3.
-- CDC, automatic hard-delete detection for incremental sources, alternate storage, PostgreSQL Gold serving or materialization, and scheduler integrations remain outside the runtime. A system timer or cron can invoke the standalone CLI.
+- CDC, automatic hard-delete detection for incremental sources, alternate storage, PostgreSQL Gold materialization, and Quack remain out of scope. See the optional [PostgreSQL Gold serving guide](docs/SERVING.md) and [scheduler guide](docs/SCHEDULING.md).

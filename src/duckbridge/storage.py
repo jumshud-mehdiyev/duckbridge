@@ -10,7 +10,7 @@ import duckdb
 
 from .config import Plan, quote
 
-CATALOG_VERSION = 3
+CATALOG_VERSION = 4
 
 
 class BusyError(Exception):
@@ -39,38 +39,45 @@ def workspace_lock(path: Path) -> Iterator[None]:
 @contextmanager
 def writer(plan: Plan, *, native_import: bool = False) -> Iterator[duckdb.DuckDBPyConnection]:
     with workspace_lock(plan.path):
-        config: dict[str, str | bool | int | float | list[str]] = {
-            "threads": str(plan.workspace.threads),
-            "memory_limit": f"{plan.workspace.memory_mb}MiB",
-            "max_temp_directory_size": f"{plan.workspace.spill_mb}MiB",
-            "enable_external_access": "true" if native_import else "false",
-            "autoinstall_known_extensions": "false",
-            "autoload_known_extensions": "false",
-        }
-        spill = str(plan.path) + ".tmp"
-        config["temp_directory"] = spill
-        started = time.monotonic()
-        deadline = started + plan.workspace.busy_timeout_ms / 1000
-        retries = 0
-        while True:
-            try:
-                db = duckdb.connect(str(plan.path), config=config)
-                break
-            except duckdb.IOException as exc:
-                if "could not set lock on file" not in str(exc).lower():
-                    raise
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise BusyError(
-                        "native_file", retries, round((time.monotonic() - started) * 1000)
-                    ) from None
-                time.sleep(min(0.025 * 2 ** min(retries, 4), remaining))
-                retries += 1
-        with db:
-            db.execute("SET TimeZone = 'UTC'")
-            if not native_import:
-                seal(db)
+        with open_writer(plan, native_import=native_import) as db:
             yield db
+
+
+@contextmanager
+def open_writer(plan: Plan, *, native_import: bool = False) -> Iterator[duckdb.DuckDBPyConnection]:
+    """Open the database while the caller holds workspace_lock."""
+    config: dict[str, str | bool | int | float | list[str]] = {
+        "threads": str(plan.workspace.threads),
+        "memory_limit": f"{plan.workspace.memory_mb}MiB",
+        "max_temp_directory_size": f"{plan.workspace.spill_mb}MiB",
+        "enable_external_access": "true" if native_import else "false",
+        "autoinstall_known_extensions": "false",
+        "autoload_known_extensions": "false",
+    }
+    spill = str(plan.path) + ".tmp"
+    config["temp_directory"] = spill
+    started = time.monotonic()
+    deadline = started + plan.workspace.busy_timeout_ms / 1000
+    retries = 0
+    while True:
+        try:
+            db = duckdb.connect(str(plan.path), config=config)
+            break
+        except duckdb.IOException as exc:
+            if "could not set lock on file" not in str(exc).lower():
+                raise
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise BusyError(
+                    "native_file", retries, round((time.monotonic() - started) * 1000)
+                ) from None
+            time.sleep(min(0.025 * 2 ** min(retries, 4), remaining))
+            retries += 1
+    with db:
+        db.execute("SET TimeZone = 'UTC'")
+        if not native_import:
+            seal(db)
+        yield db
 
 
 def seal(db: duckdb.DuckDBPyConnection) -> None:
@@ -95,7 +102,7 @@ def initialize(db: duckdb.DuckDBPyConnection) -> None:
         versions = db.execute(f"SELECT version FROM {catalog}.ops.catalog").fetchall()
         if not versions:
             db.execute(f"INSERT INTO {catalog}.ops.catalog VALUES (?)", [CATALOG_VERSION])
-        elif versions in ([(1,)], [(2,)]):
+        elif versions in ([(1,)], [(2,)], [(3,)]):
             db.execute(f"UPDATE {catalog}.ops.catalog SET version = ?", [CATALOG_VERSION])
         elif versions != [(CATALOG_VERSION,)]:
             raise RunError("unsupported_catalog_version")
@@ -138,6 +145,9 @@ def initialize(db: duckdb.DuckDBPyConnection) -> None:
                 lower_date DATE, upper_date DATE, inserted_rows BIGINT, duration_ms BIGINT,
                 memory_bytes BIGINT, temporary_bytes BIGINT,
                 PRIMARY KEY (run_id, dataset_id, ordinal)
+            );
+            CREATE TABLE IF NOT EXISTS {catalog}.ops.serving_contracts (
+                table_name VARCHAR PRIMARY KEY, columns_json VARCHAR NOT NULL
             );
             CREATE TABLE IF NOT EXISTS {catalog}.ops.publications (
                 layer VARCHAR, target_table VARCHAR, dataset_id VARCHAR, run_id VARCHAR,

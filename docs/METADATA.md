@@ -38,6 +38,8 @@ serving:
     table_name: customer_sales
 ```
 
+Migration 004 adds opt-in serving targets, additive refresh approval, and serving receipts. See [Gold serving](SERVING.md) for registration, validation, and recovery.
+
 ## Schema and relationship summary
 
 | Table | Purpose |
@@ -46,7 +48,7 @@ serving:
 | `pipeline`, `revision` | Named pipeline, active revision pointer, digest and workspace engine options. Identical imports to one pipeline reuse the revision. |
 | `source_connection`, `source_table` | Revision-scoped environment references, resource settings, and source relation and extraction policies. |
 | `dataset`, `dataset_column`, `dataset_dependency`, `quality_rule`, `sql_asset` | Ordered mappings, dependency edges, rule policies, and frozen SQL in the same revision. |
-| `pipeline_step`, `serving_mapping` | Ordered dataset steps and descriptive Gold destination mappings. |
+| `pipeline_step`, `serving_mapping` | Ordered dataset steps and revision-scoped Gold destination mappings. |
 | `execution_request`, `pipeline_execution`, `step_execution` | Pipeline-scoped idempotency key, pinned revision, run state, and observed per-dataset outcomes and metrics. |
 | `publication_receipt` | PostgreSQL mirror keyed by run UUID. The matching DuckDB record uses the UUID in hex form. |
 | `schema_migration` | Applied PostgreSQL schema versions and their checksums. |
@@ -60,9 +62,9 @@ Use a stable request key per logical invocation. A repeated key in the same pipe
 | State | Evidence |
 | --- | --- |
 | `RUNNING` | The request and attempt were recorded. If the worker disappears before recording another state, this can be stale. |
-| `SUCCESS` | A matching DuckDB receipt was confirmed and PostgreSQL step logs finalized. |
+| `SUCCESS` | A matching DuckDB receipt was confirmed, any configured serving effects were verified, and PostgreSQL finalized the step logs. |
 | `FAILED` | DuckDB recorded failure or abandonment and no matching publication receipt exists. |
-| `PARTIAL` | PostgreSQL has mirrored a verified DuckDB receipt. Step finalization is pending. |
+| `PARTIAL` | PostgreSQL has mirrored a verified DuckDB receipt. Step finalization or configured serving effects are pending. |
 | `UNCERTAIN` | The commit outcome could not be verified. A CLI response may report this while PostgreSQL still shows `RUNNING` if the connection was lost. |
 
 DuckDB inserts its append-only receipt in the same transaction as the Raw, Silver, and Gold table replacements and successful local audit. PostgreSQL subsequently mirrors that receipt and finalizes step logs in separate transactions. This is reconciliation across database boundaries, with no distributed transaction commit. Step logs report observed work, including rollback and failures. A step with no durable evidence remains `UNOBSERVED`.
@@ -73,4 +75,4 @@ If a run stops, inspect `metadata history` and invoke:
 duckbridge metadata reconcile --pipeline synthetic --request-key demo-001
 ```
 
-Reconciliation acquires both locks before classifying unfinished work. It uses the bound workspace identity, the pinned revision, and the original run's receipt. It can recover an older commit even after a later run advances the latest table markers. If the workspace or the local attempt record is missing, keep the outcome uncertain. Resolve workspace availability or identity before attempting another reconciliation. Reconciliation never reruns the pipeline. A completed request exits 0 on success or 3 on failure. Busy work exits 4. Recorded running, partial, and uncertain states exit 5. Ctrl-C exits 130.
+Reconciliation acquires both locks before classifying unfinished work. It uses the bound workspace identity, the pinned revision, and the original run's receipt. It can recover an older core-only commit after the latest table markers advance. Serving reconciliation additionally verifies that the mapped publication is still current. If the workspace or the local attempt record is missing, keep the outcome uncertain. Resolve workspace availability or identity before attempting another reconciliation. Reconciliation never reruns the pipeline. A completed request exits 0 on success or 3 on failure. Busy work exits 4. Recorded running, partial, and uncertain states exit 5. Ctrl-C exits 130.
