@@ -13,7 +13,7 @@
 | R9 | Docker local development, unit and integration coverage, GitHub Actions, and contributor/operator documentation. | Build and install a wheel, run synthetic suites, and reproduce local setup from documentation. |
 | R10 | Synthetic-only project data, least privilege, secret hygiene and optional external integrations. | Prove scoped roles, sanitized output, restricted networking and absence of plaintext secrets in fixtures and logs. |
 
-Incremental mode requires a declared source contract. The first release supports stable upsert keys and timestamp-based increments with a bounded lateness window. Hard deletes require a full refresh or explicit tombstones. CDC and arbitrary cross-source snapshot consistency are outside the first release. Production readiness requires documented capacity limits, recovery drills, and supported-version evidence.
+Incremental mode requires a declared source contract. The first release supports stable upsert keys and timestamp-based increments with a bounded lateness window. Hard deletes require a full refresh in the current implementation. Tombstone application remains a future acceptance criterion. CDC and arbitrary cross-source snapshot consistency are outside the first release. Production readiness requires documented capacity limits, recovery drills, and supported-version evidence.
 
 | Additional ID | Requirement | Acceptance evidence |
 | --- | --- | --- |

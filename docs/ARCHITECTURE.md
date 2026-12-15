@@ -68,7 +68,7 @@ One PostgreSQL schema stores source and dataset revisions, named pipelines, orde
 
 Psycopg change extractors stage a bounded source snapshot and apply key-based changes to the native Raw table inside the publication transaction. Incremental cutoffs and static promotion boundaries stay in the same DuckDB commit as downstream tables and receipts. DATE_BATCH adds a validated row-local projection over one dependency and records half-open batch progress with publication. See the [strategy contracts and recovery workflow](STRATEGIES.md).
 
-### Phase 1 native extraction qualification
+### Native extraction qualification
 
 YAML v1 models engine, load type and strategy independently. `FULL_REFRESH` with `STANDARD` supports the existing psycopg extractor, native read-only ATTACH plus CTAS, and reviewed explicit `postgres_query` SELECTs. Native paths are explicit opt-ins. The PostgreSQL extension must match DuckDB 2.0.1 and pass the configured digest check. Signed distribution is still an open deployment gate. Test builds use the pinned upstream extension in an isolated worker with unsigned loading allowed specifically for the verified local artifact.
 
@@ -118,7 +118,7 @@ Default to a single host with local durable storage. Use an OS advisory lock for
 
 Use Docker Compose with one or two isolated synthetic PostgreSQL instances for development. Cron or a system timer can launch the CLI on a small VM or existing machine with persistent workspace and backups. Keep one owner for each workspace when Airflow invokes the CLI through a dedicated worker or service. Independent workspaces may run in parallel within host budgets. Use the scheduler for retry timing and overlap control and retain lock and idempotency checks in DuckBridge. Drop external integrations from minimal deployments.
 
-Provide CLI operations for `config validate`, `plan`, `init`, `migrate`, `run`, `history`, `status`, and `replay`. Define machine-readable output and stable exit codes for validation, runtime failure and busy conditions. Back up after quiescing the writer or through an engine-supported consistent backup process. Test restore against the catalog and WAL behavior of the pinned version. See [serving decisions](DECISIONS.md) for the PostgreSQL access boundary.
+The standalone CLI provides `config validate`, `plan`, `init`, `run` and `history`. Metadata initialization applies control-plane migrations. Metadata execution and reconciliation use stable request keys and return structured outcomes. See [metadata](METADATA.md) for exit codes. Back up after quiescing the writer or through an engine-supported consistent backup process. Test restore against the catalog and WAL behavior of the pinned version. See [serving decisions](DECISIONS.md) for the PostgreSQL access boundary.
 
 ## Reader and writer coordination
 

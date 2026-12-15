@@ -1,13 +1,8 @@
-# Implementation roadmap
+# Roadmap
 
-Review documentation and code through topic-branch pull requests against `main`. All criteria use project-authored synthetic data.
+1. **Approve the public candidate.** Resolve distribution naming and licensing, review CI and history-audit evidence, and decide whether to authorize a tag and release.
+2. **Qualify deployment profiles.** Obtain a compatible signed scanner, evaluate enforceable FDW reader release, and rerun capacity and recovery drills on representative storage and data.
+3. **Expand maintainability coverage.** Qualify another PostgreSQL major, profile migration and backup upgrades, and exercise the optional Airflow example end to end.
+4. **Review new data-plane capabilities separately.** CDC, delete propagation and new serving topologies require their own source semantics, recovery model, and synthetic acceptance gates.
 
-| Phase | Scope | Measurable acceptance gate |
-| --- | --- | --- |
-| 0. Architecture | Native storage, off-hours operating model and documented serving qualification plan | Seven Markdown files, two parsed Mermaid diagrams, resolved local links and a clean whitespace check against `origin/main`. |
-| 1. Native full-refresh core | Python 3.12 wheel and CLI with config validation, plan, initialization, run and history. One PostgreSQL 15 synthetic source with bounded streaming, column mapping, one Raw/Silver/Gold SQL DAG, workspace lock, bounded file-open retries, blocking quality checks and audit. Compose fixture and PR CI. | Install the wheel without integration components. Verify expected schema and row counts for the synthetic order-items pipeline and identical contents on rerun. Reject a cyclic graph before source access. Inject a blocking quality failure and a pre-commit failure. Previous tables and the successful run marker must survive both. A racing runner exits busy. A holding reader remains connected through a bounded busy exit. A fresh run succeeds after the reader closes. |
-| 2. Incremental and restart | Typed watermarks, overlap, keyed upserts, tombstones, replay, multi-source routing, transient source retry and recovery | Pass equal-cursor, late-commit within overlap, replay, tombstone, full-refresh delete and two-source cases. Inspect committed data and watermark after crashes before and after commit. Show connection, time and byte limits abort safely. |
-| 3. Operational release | Cron example, restore, schema evolution, resource checks, release automation and optional Airflow profile | Restore into a clean workspace and compare row counts, schema fingerprints and checkpoints. On a 1 GiB capped Linux runner execute a synthetic million-row load with a 512 MiB DuckDB limit and 512 MiB spill quota and record RSS and spill. Exercise a scheduled trigger and overlap handling. Claim Airflow support only after its separate profile passes. |
-| 4. Independent PostgreSQL serving qualification | Investigate a read-only native-file adapter outside the core runner | Execute typed queries from psql, enforce Gold-only scoped access, prove both handoff directions with no session termination or second persistent Gold copy, and meet the documented synthetic workload performance budgets. Publish the pinned matrix or record the adapter as unqualified. |
-
-Phase 1 uses full refresh. Watermark advancement, replay and data deletions through incremental changes enter in Phase 2. Phase 4 may proceed independently of core release and needs an available isolated extension build. Select a project license before public packaging. See [possible future extensions](DECISIONS.md#possible-future-extensions).
+The [requirements](REQUIREMENTS.md) retain the original acceptance criteria. The [candidate notes](RELEASE_CANDIDATE.md) describe current support.

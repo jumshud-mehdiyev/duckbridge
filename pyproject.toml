@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "duckbridge"
 version = "0.1.0"
-description = "Metadata-driven PostgreSQL to native DuckDB full refresh"
+description = "Metadata-driven PostgreSQL to native DuckDB batch analytics"
 readme = "README.md"
 requires-python = ">=3.12,<3.13"
 dependencies = ["duckdb==2.0.1", "psycopg[binary]==3.3.10", "PyYAML==6.0.2", "pydantic==2.11.9"]
