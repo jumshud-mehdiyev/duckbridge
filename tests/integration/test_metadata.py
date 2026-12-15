@@ -100,7 +100,7 @@ def test_revisions_execution_and_idempotency(
         assert initial != newer
         # The runtime uses the frozen SQL instead of this now-missing checkout file.
         remote.unlink()
-        first = orchestration.execute(pg, "default", "schedule:one")
+        first = orchestration.execute(pg, "default", "manual:one")
         assert first["state"] == "SUCCESS" and first["revision_id"] == initial
         target = example.parent / "state/analytics.duckdb"
         with duckdb.connect(str(target), read_only=True) as db:
@@ -108,8 +108,8 @@ def test_revisions_execution_and_idempotency(
                 "SELECT revenue FROM gold.customer_sales ORDER BY customer_id LIMIT 1"
             ).fetchone()
         activate(pg, "default", newer)
-        assert orchestration.execute(pg, "default", "schedule:one") == first
-        second = orchestration.execute(pg, "default", "schedule:two")
+        assert orchestration.execute(pg, "default", "manual:one") == first
+        second = orchestration.execute(pg, "default", "manual:two")
         assert second["state"] == "SUCCESS" and second["revision_id"] == newer
         audit = orchestration.history(pg, "default", 10)
         assert len(audit) == 2 and all(a["receipt"] for a in audit)
@@ -315,7 +315,7 @@ def test_version_one_workspace_receives_additive_receipt_migration(
         db.execute("INSERT INTO ops.catalog VALUES (1)")
     run(plan)
     with duckdb.connect(str(plan.path), read_only=True) as db:
-        assert db.execute("SELECT version FROM ops.catalog").fetchone() == (4,)
+        assert db.execute("SELECT version FROM ops.catalog").fetchone() == (5,)
     assert receipt_count(example) == 1
 
 
@@ -659,3 +659,103 @@ def test_failed_migration_does_not_publish_ddl_or_ledger(
             "SELECT to_regclass('duckbridge_meta.interrupted') AS name"
         ).fetchone() == {"name": None}
         assert migrate(pg) == [1, 2, 3, 4]
+
+
+def test_manual_request_cannot_reserve_daily_key(example: Path, metadata_db: str) -> None:
+    import_active(example)
+    with connect() as pg:
+        with pytest.raises(ConfigError, match="reserved"):
+            orchestration.execute(pg, "default", "schedule:2026-01-10")
+
+
+def test_start_failure_can_reconcile_without_native_publication(
+    example: Path, metadata_db: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import_active(example)
+
+    def interrupted(*args: object, **kwargs: object) -> None:
+        raise OSError("synthetic handoff interruption")
+
+    with connect() as pg, monkeypatch.context() as patch:
+        patch.setattr(orchestration, "run_locked", interrupted)
+        outcome = orchestration.execute(pg, "default", "handoff")
+        assert outcome["state"] == "UNCERTAIN"
+        recovered = orchestration.reconcile(pg, "default", "handoff")
+        assert recovered["state"] == "FAILED"
+        assert recovered["diagnostic"] == "interrupted_run"
+    assert receipt_count(example) == 0
+
+
+def test_kill_after_metadata_start_releases_queue(example: Path, metadata_db: str) -> None:
+    from duckbridge.worker import enqueue, work_once
+
+    import_active(example)
+    script = """
+import os, signal
+from duckbridge import orchestration
+from duckbridge.metadata import connect
+real_start = orchestration.start
+def kill_after_start(*args, **kwargs):
+    real_start(*args, **kwargs)
+    os.kill(os.getpid(), signal.SIGKILL)
+orchestration.start = kill_after_start
+with connect() as pg:
+    orchestration.execute(pg, 'default', 'killed')
+"""
+    child = subprocess.run([sys.executable, "-c", script], timeout=20, check=False)
+    assert child.returncode == -9
+    with connect() as pg:
+        enqueue(pg, "default", "next")
+        assert work_once(pg)["state"] == "SUCCESS"
+        assert orchestration.lookup(pg, "default", "killed")["diagnostic"] == "interrupted_run"
+    assert receipt_count(example) == 1
+
+
+def test_guarded_operator_resolution_of_legacy_gap(example: Path, metadata_db: str) -> None:
+    from duckbridge.worker import enqueue, work_once
+
+    revision = import_active(example)
+    with connect() as pg:
+        published = orchestration.execute(pg, "default", "published")
+        with duckdb.connect(str(load_config(example).path), read_only=True) as db:
+            workspace_id = orchestration.identity(db)
+        legacy = uuid4()
+        orchestration.start(pg, "default", "legacy", revision, workspace_id, run_id=legacy)
+        assert (
+            orchestration.reconcile(pg, "default", "legacy")["diagnostic"]
+            == "local_attempt_missing"
+        )
+        with pytest.raises(RunError, match="matching_uncertain_run"):
+            orchestration.reconcile(pg, "default", "legacy", abandon_missing_attempt=uuid4())
+        with pytest.raises(RunError, match="matching_uncertain_run"):
+            orchestration.reconcile(
+                pg, "default", "published", abandon_missing_attempt=published["run_id"]
+            )
+        settled = orchestration.reconcile(pg, "default", "legacy", abandon_missing_attempt=legacy)
+        assert settled["state"] == "FAILED"
+        assert settled["diagnostic"] == "operator_abandoned_missing_attempt"
+        enqueue(pg, "default", "next")
+        assert work_once(pg)["state"] == "SUCCESS"
+    assert receipt_count(example) == 2
+
+
+def test_legacy_daily_collision_leaves_other_work_eligible(example: Path, metadata_db: str) -> None:
+    from datetime import UTC, datetime
+
+    from duckbridge.worker import enqueue, work_once
+
+    schedule_pipeline(example, enqueue_daily=True, window_start="00:00", window_end="23:59")
+    when = datetime(2026, 1, 10, 12, tzinfo=UTC)
+    with connect() as pg:
+        revision, _ = orchestration.load_revision(pg, "default")
+        pg.execute(
+            """
+            INSERT INTO duckbridge_meta.execution_request
+            (request_id,pipeline_key,request_key,revision_id)
+            VALUES (%s,'default','schedule:2026-01-10',%s)
+        """,
+            [uuid4(), revision],
+        )
+        enqueue(pg, "default", "other")
+        assert work_once(pg, now=when)["request_key"] == "other"
+        assert work_once(pg, now=when)["state"] == "IDLE"

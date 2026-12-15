@@ -8,7 +8,7 @@ Build and install from a reviewed checkout using the [synthetic quickstart](../R
 | Native runtime | DuckDB 2.0.1 |
 | PostgreSQL source and metadata | PostgreSQL 15.20 synthetic profile |
 | Python drivers and configuration | psycopg and psycopg-binary 3.3.10, PyYAML 6.0.2, Pydantic 2.11.9 |
-| Configuration and catalogs | YAML v1, native catalog v4, PostgreSQL migrations 001–004 |
+| Configuration and catalogs | YAML v1, native catalog v5, PostgreSQL migrations 001–004 |
 | Native scanner | Pinned source-built local artifact verified by digest. Signed production artifact unqualified. |
 | PostgreSQL Gold serving | PostgreSQL 15.20, duckdb_fdw 2.0.2 with libduckdb 2.0.1, read-only same-inode mount |
 | Pooling and scheduling | PgBouncer 1.18.0 session and transaction modes tested. Cron/systemd examples use the one-shot worker. Airflow runtime unqualified. |
@@ -20,7 +20,7 @@ Other versions, OS/architectures and shared or network filesystems require separ
 1. Stop triggers and workers. Drain or reconcile unfinished requests and coordinate read transactions before taking the workspace lock.
 2. Back up the checkpointed, closed native file and PostgreSQL metadata together. Record workspace UUID, current publication IDs, receipts and catalog versions. Test restores in an isolated location.
 3. Install the candidate wheel in a separate environment and run `python -m pip check`. In metadata mode run `duckbridge metadata init` once under the migration role. The migrator verifies the existing migration checksums and applies pending migrations transactionally. Standalone `duckbridge --config PATH init` upgrades supported local catalog versions under the workspace lock.
-4. Validate YAML or the active frozen revision, preview the plan, and run a known fixture. Verify row counts, checkpoints, receipt parity and idempotency. Resume workers only after existing claims are reconciled. Validate optional serving separately.
+4. Validate YAML or the active frozen revision, preview the plan, and run a known fixture. Existing v0.1.0 change checkpoints retain their watermark but require a [verified-source rebuild](STRATEGIES.md#verify-source-identity-and-rebuild) before advancing. Verify row counts, checkpoints, receipt parity and idempotency. Resume workers only after existing claims are reconciled. Validate optional serving separately.
 5. To roll back, stop workers again and restore the compatible wheel and matched pre-upgrade snapshots. Reconcile outstanding requests before resuming. Keep the new state for audit. Avoid downgrading an already migrated file in place.
 
 Use restrictive ownership, least-privilege PostgreSQL roles and runtime secret injection. The [security guide](SECURITY.md) and [adoption guide](../PRODUCTION_ADOPTION.md) cover isolation and recovery.

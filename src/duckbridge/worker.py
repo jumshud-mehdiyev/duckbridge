@@ -21,12 +21,11 @@ from .metadata import (
     pipeline_key,
     schedule_for,
 )
-from .orchestration import TERMINAL, execute_locked, reconcile_locked, request_key
+from .orchestration import SCHEDULE_PREFIX, TERMINAL, execute_locked, reconcile_locked, request_key
 from .scratch import cleanup_scratch
 from .storage import RunError
 
 type Outcome = dict
-SCHEDULE_PREFIX = "schedule:"
 
 
 def window_day(policy: Schedule, utc: datetime) -> date | None:
@@ -222,7 +221,19 @@ def enqueue_daily(pg: Connection, selected: str | None, now: datetime) -> None:
                     daily_revision=row["active_revision"],
                 )
             except RunError as exc:
-                if str(exc) != "metadata_revision_not_found":
+                if str(exc) == "metadata_request_key_conflict":
+                    # A v0.1.0 manual request already owns this immutable key.
+                    print(
+                        json.dumps(
+                            {
+                                "event": "daily_key_collision",
+                                "pipeline": row["pipeline_key"],
+                                "slot": str(slot),
+                            }
+                        ),
+                        file=sys.stderr,
+                    )
+                elif str(exc) != "metadata_revision_not_found":
                     raise
 
 

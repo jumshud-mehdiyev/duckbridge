@@ -20,7 +20,7 @@ from .metadata import (
     revision_options,
     workspace,
 )
-from .runner import native_keys, run_locked
+from .runner import native_keys, prepare_attempt, run_locked
 from .serving import GoldSnapshot, read_published, refresh, reserve
 from .storage import (
     BusyError,
@@ -32,6 +32,7 @@ from .storage import (
     workspace_lock,
 )
 
+SCHEDULE_PREFIX = "schedule:"
 TERMINAL = {"SUCCESS", "FAILED"}
 
 
@@ -79,9 +80,9 @@ def start(
     revision: UUID,
     workspace_id: UUID,
     *,
+    run_id: UUID,
     queued_request: UUID | None = None,
 ) -> dict:
-    run_id = uuid4()
     request_id = queued_request or uuid4()
     with pg.transaction():
         pg.execute(
@@ -200,6 +201,8 @@ def settle(
     execution: dict,
     plan: Plan,
     options: PipelineOptions,
+    *,
+    abandon_missing_attempt: bool = False,
 ) -> dict | PendingServing:
     """Mirror durable evidence while the workspace is locked and no transaction is open."""
     run_id = execution["run_id"]
@@ -222,6 +225,39 @@ def settle(
             [run_id.hex],
         )
     )
+    if abandon_missing_attempt:
+        marker = db.execute(
+            f"""SELECT 1 FROM {catalog}.ops.publications WHERE run_id=?
+                UNION ALL SELECT 1 FROM {catalog}.ops.checkpoints WHERE run_id=? LIMIT 1""",
+            [run_id.hex, run_id.hex],
+        ).fetchone()
+        if local_runs or receipts or marker or execution["state"] == "PARTIAL":
+            raise RunError("missing_attempt_resolution_has_native_evidence")
+        with pg.transaction():
+            if (
+                pg.execute(
+                    "SELECT 1 FROM duckbridge_meta.publication_receipt WHERE run_id=%s", [run_id]
+                ).fetchone()
+                or execution["serving_receipt"] is not None
+                or pg.execute(
+                    """SELECT 1 FROM duckbridge_meta.step_execution
+                       WHERE run_id=%s AND state <> 'UNOBSERVED' LIMIT 1""",
+                    [run_id],
+                ).fetchone()
+            ):
+                raise RunError("missing_attempt_resolution_has_metadata_evidence")
+            pg.execute(
+                """
+                UPDATE duckbridge_meta.pipeline_execution
+                SET state='FAILED', diagnostic='operator_abandoned_missing_attempt',
+                    finished_at=clock_timestamp(), current_step=NULL
+                WHERE run_id=%s
+            """,
+                [run_id],
+            )
+        result = lookup(pg, execution["pipeline_key"], execution["request_key"])
+        assert result is not None
+        return result
     if not local_runs:
         return uncertain(pg, execution, "local_attempt_missing")
     local = local_runs[0]
@@ -373,6 +409,8 @@ def execute(
         ).fetchone()
         if pending:
             return {**pending, "state": "QUEUED", "pipeline_key": pipeline, "request_key": key}
+        if key.startswith(SCHEDULE_PREFIX):
+            raise ConfigError("schedule request keys are reserved")
         # Keep the Gold revision available for pending serving reconciliation.
         if pg.execute("""
             SELECT 1 FROM duckbridge_meta.pipeline_execution e
@@ -413,8 +451,16 @@ def execute_locked(
             if bound is not None and identity(db) != bound:
                 raise RunError("workspace_identity_mismatch")
             initialize(db)
+            run_id = uuid4()
+            prepare_attempt(db, plan, run_id.hex)
             execution = start(
-                pg, pipeline, key, revision, identity(db), queued_request=queued_request
+                pg,
+                pipeline,
+                key,
+                revision,
+                identity(db),
+                run_id=run_id,
+                queued_request=queued_request,
             )
 
             def reserve_gold() -> None:
@@ -442,16 +488,26 @@ def execute_locked(
         return finish_serving(pg, plan, outcome)
 
 
-def reconcile(pg: Connection, pipeline: str, key: str) -> dict:
+def reconcile(
+    pg: Connection, pipeline: str, key: str, *, abandon_missing_attempt: UUID | None = None
+) -> dict:
     pipeline, key = pipeline_key(pipeline), request_key(key)
     with execution_claim(pg):
-        return reconcile_locked(pg, pipeline, key)
+        return reconcile_locked(pg, pipeline, key, abandon_missing_attempt=abandon_missing_attempt)
 
 
-def reconcile_locked(pg: Connection, pipeline: str, key: str) -> dict:
+def reconcile_locked(
+    pg: Connection, pipeline: str, key: str, *, abandon_missing_attempt: UUID | None = None
+) -> dict:
     execution = lookup(pg, pipeline, key)
     if execution is None:
         raise RunError("metadata_request_not_found")
+    if abandon_missing_attempt is not None and (
+        execution["run_id"] != abandon_missing_attempt
+        or execution["state"] != "UNCERTAIN"
+        or execution["diagnostic"] != "local_attempt_missing"
+    ):
+        raise RunError("missing_attempt_resolution_requires_matching_uncertain_run")
     if execution["state"] in TERMINAL:
         return execution
     _, plan = load_revision(pg, pipeline, execution["revision_id"])
@@ -466,12 +522,23 @@ def reconcile_locked(pg: Connection, pipeline: str, key: str) -> dict:
                     return uncertain(pg, execution, "workspace_identity_mismatch")
                 # Once both locks are held, a local running attempt is abandoned.
                 initialize(db)
-                outcome = settle(pg, db, execution, plan, options)
+                outcome = settle(
+                    pg,
+                    db,
+                    execution,
+                    plan,
+                    options,
+                    abandon_missing_attempt=abandon_missing_attempt is not None,
+                )
             return finish_serving(pg, plan, outcome)
     except BusyError:
         # A disconnected worker may still own the DuckDB lock.
         raise
-    except (OSError, duckdb.Error, RunError):
+    except RunError:
+        if abandon_missing_attempt is not None:
+            raise
+        return uncertain(pg, execution, "metadata_workspace_unavailable")
+    except (OSError, duckdb.Error):
         return uncertain(pg, execution, "metadata_workspace_unavailable")
 
 

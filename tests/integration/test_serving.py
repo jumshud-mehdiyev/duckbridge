@@ -432,3 +432,31 @@ pool_mode={mode}
         finally:
             pool.terminate()
             pool.wait(timeout=5)
+
+
+def test_kill_after_serving_commit_reconciles_without_republication(
+    serving: tuple[Path, str, str],
+) -> None:
+    example, _, reader_dsn = serving
+    activate_serving(example)
+    code = """
+import os, signal
+from duckbridge import orchestration
+from duckbridge.metadata import connect
+original = orchestration.refresh
+def killed(*args, **kwargs):
+    original(*args, **kwargs)
+    os.kill(os.getpid(), signal.SIGKILL)
+orchestration.refresh = killed
+with connect() as pg:
+    orchestration.execute(pg, 'default', 'serving-ack')
+"""
+    child = subprocess.run([sys.executable, "-c", code], timeout=25, check=False)
+    assert child.returncode == -signal.SIGKILL
+    with psycopg.connect(reader_dsn) as reader:
+        assert reader.execute("SELECT count(*) FROM gold_api.sales").fetchone() == (12,)
+    with connect() as pg:
+        recovered = reconcile(pg, "default", "serving-ack")
+        assert recovered["state"] == "SUCCESS" and recovered["serving_receipt"]
+    with duckdb.connect(str(load_config(example).path), read_only=True) as db:
+        assert db.execute("SELECT count(*) FROM ops.publication_receipts").fetchone() == (1,)

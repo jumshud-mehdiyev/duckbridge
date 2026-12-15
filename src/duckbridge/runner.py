@@ -152,6 +152,26 @@ def run(plan: Plan, *, before_commit: Callable[[], None] | None = None) -> str:
         return run_locked(db, plan, uuid4().hex, before_commit=before_commit)
 
 
+def prepare_attempt(db: duckdb.DuckDBPyConnection, plan: Plan, run_id: str) -> None:
+    """Persist native evidence before an orchestrated attempt becomes visible."""
+    catalog = current_catalog(db)
+    db.execute(
+        f"""
+        INSERT INTO {catalog}.ops.runs (run_id, status, started_at, config_digest, sql_digest,
+                              duckdb_version, psycopg_version)
+        VALUES (?, 'running', ?, ?, ?, ?, ?) ON CONFLICT (run_id) DO NOTHING
+        """,
+        [
+            run_id,
+            datetime.now(UTC),
+            plan.config_digest,
+            plan.sql_digest,
+            duckdb.__version__,
+            psycopg.__version__,
+        ],
+    )
+
+
 def run_locked(
     db: duckdb.DuckDBPyConnection,
     plan: Plan,
@@ -164,21 +184,7 @@ def run_locked(
     started = time.monotonic()
     native = native_keys(plan)
     catalog = current_catalog(db)
-    db.execute(
-        f"""
-        INSERT INTO {catalog}.ops.runs (run_id, status, started_at, config_digest, sql_digest,
-                              duckdb_version, psycopg_version)
-        VALUES (?, 'running', ?, ?, ?, ?, ?)
-        """,
-        [
-            run_id,
-            datetime.now(UTC),
-            plan.config_digest,
-            plan.sql_digest,
-            duckdb.__version__,
-            psycopg.__version__,
-        ],
-    )
+    prepare_attempt(db, plan, run_id)
     dataset_metrics: list[tuple] = []
     rule_metrics: list[tuple] = []
     stages = {key: f'temp.main."stage_{run_id}_{index}"' for index, key in enumerate(plan.order)}

@@ -51,6 +51,13 @@ def add_commands(commands: argparse._SubParsersAction, positive) -> None:
             command.add_argument("--revision", type=UUID, required=name == "activate")
         if name in {"run", "reconcile"}:
             command.add_argument("--request-key", required=True)
+        if name == "reconcile":
+            command.add_argument(
+                "--abandon-missing-attempt",
+                type=UUID,
+                metavar="RUN_ID",
+                help="Attest that the matching uncertain legacy attempt never published",
+            )
         if name == "history":
             command.add_argument("--limit", type=positive, default=20)
 
@@ -113,7 +120,12 @@ def dispatch(args: argparse.Namespace) -> tuple[int, dict]:
                 observer=lambda execution: observe(pg, execution),
             )
         else:
-            outcome = reconcile(pg, args.pipeline, args.request_key)
+            outcome = reconcile(
+                pg,
+                args.pipeline,
+                args.request_key,
+                abandon_missing_attempt=args.abandon_missing_attempt,
+            )
         exit_code = {"SUCCESS": 0, "IDLE": 0, "FAILED": 3}.get(outcome["state"], 5)
         return exit_code, outcome
 

@@ -341,3 +341,113 @@ def test_static_default_rejects_empty_mutable_even_with_historical_rows(
     with duckdb.connect(str(load_config(path).path), read_only=True) as db:
         assert db.execute("SELECT count(*) FROM ops.checkpoints").fetchone() == (0,)
         assert db.execute("SELECT count(*) FROM ops.publication_receipts").fetchone() == (0,)
+
+
+def test_date_batch_accepts_high_date(tmp_path: Path) -> None:
+    from duckbridge.config import Dataset
+    from duckbridge.storage import current_catalog, initialize
+    from duckbridge.strategies import date_transform
+
+    dataset = Dataset.model_validate(
+        {
+            "id": "silver",
+            "layer": "silver",
+            "table": "silver",
+            "depends_on": ["raw"],
+            "sql": "projection.sql",
+            "transform_strategy": "DATE_BATCH",
+            "date_batch": {"relation": "raw", "date_column": "day", "batch_days": 1},
+            "columns": [{"source": "day", "target": "day", "type": "TIMESTAMP"}],
+        }
+    )
+    with duckdb.connect() as db:
+        initialize(db)
+        db.execute("CREATE TABLE input AS SELECT TIMESTAMP '9999-12-31 23:59:59' AS day")
+        db.execute("CREATE TABLE stage(day TIMESTAMP)")
+        date_transform(
+            db,
+            current_catalog(db),
+            "stage",
+            dataset,
+            {"raw": "input"},
+            "SELECT day FROM raw WHERE {{batch_filter}}",
+            "sentinel",
+        )
+        assert (
+            db.execute("SELECT * FROM stage").fetchall()
+            == db.execute("SELECT * FROM input").fetchall()
+        )
+
+
+def test_changed_source_identity_leaves_checkpoint_and_data_unchanged(
+    source, tmp_path: Path
+) -> None:
+    from duckbridge.storage import RunError
+
+    pg, relation, name = source
+    path = write_config(
+        tmp_path, name, load_type="INCREMENTAL", incremental=changes(watermark="observed")
+    )
+    pg.execute(
+        sql.SQL("INSERT INTO {} VALUES (1, 10, now()-interval '1 day', NULL)").format(relation)
+    )
+    run(load_config(path))
+    prior = snapshot(path)
+    original = pg.execute("SELECT source_id FROM duckbridge_source.identity").fetchone()
+    try:
+        pg.execute("UPDATE duckbridge_source.identity SET source_id = gen_random_uuid()")
+        with pytest.raises(RunError, match="source_identity_mismatch"):
+            run(load_config(path))
+        assert snapshot(path) == prior
+    finally:
+        pg.execute("UPDATE duckbridge_source.identity SET source_id=%s", original)
+
+
+def test_v4_checkpoint_preserved_and_requires_explicit_rebuild(source, tmp_path: Path) -> None:
+    pg, relation, name = source
+    path = write_config(
+        tmp_path, name, load_type="INCREMENTAL", incremental=changes(watermark="observed")
+    )
+    pg.execute(
+        sql.SQL("INSERT INTO {} VALUES (1, 10, now()-interval '1 day', NULL)").format(relation)
+    )
+    plan = load_config(path)
+    run(plan)
+    old = snapshot(path)
+    with duckdb.connect(str(plan.path)) as db:
+        db.execute(
+            "ALTER TABLE ops.checkpoints DROP COLUMN source_id; UPDATE ops.catalog SET version=4"
+        )
+    with pytest.raises(RunError, match="legacy_checkpoint_requires_rebuild"):
+        run(plan)
+    assert snapshot(path) == old
+    with duckdb.connect(str(plan.path), read_only=True) as db:
+        assert db.execute("SELECT version FROM ops.catalog").fetchone() == (5,)
+        assert db.execute("SELECT source_id FROM ops.checkpoints").fetchone() == (None,)
+
+
+def test_credential_rotation_retains_source_identity(source, tmp_path: Path, monkeypatch) -> None:
+    pg, relation, name = source
+    path = write_config(
+        tmp_path, name, load_type="INCREMENTAL", incremental=changes(watermark="observed")
+    )
+    plan = load_config(path)
+    original = os.environ["DUCKBRIDGE_SYNTHETIC_DSN"]
+    pg.execute(
+        sql.SQL("INSERT INTO {} VALUES (1, 10, now()-interval '1 day', NULL)").format(relation)
+    )
+    run(plan)
+    role_name = "rotate_" + uuid4().hex
+    role = sql.Identifier(role_name)
+    password = uuid4().hex
+    pg.execute(sql.SQL("CREATE ROLE {} LOGIN PASSWORD {}").format(role, sql.Literal(password)))
+    try:
+        pg.execute(sql.SQL("GRANT duckbridge_reader TO {}").format(role))
+        monkeypatch.setenv(
+            "DUCKBRIDGE_SYNTHETIC_DSN", make_conninfo(original, user=role_name, password=password)
+        )
+        pg.execute(sql.SQL("INSERT INTO {} VALUES (2, 20, now(), NULL)").format(relation))
+        run(plan)
+        assert snapshot(path)[0] == [(1, 10), (2, 20)]
+    finally:
+        pg.execute(sql.SQL("DROP ROLE {}").format(role))

@@ -114,3 +114,27 @@ Observed on Linux x86-64, PostgreSQL 15.20, Python 3.12.14 and DuckDB 2.0.1 with
 At one million rows the 1% changes completed in about 0.22–0.24 s after 9.26–9.58 s bootstraps. These compare steady-state work with an initial load on this fixture. DATE_BATCH matched STANDARD row for row but took 1.04 s versus 0.79 s and used slightly more peak RSS. The seven-day slices did not improve this projection's measured resource use.
 
 For adoption in another ETL framework, start with bounded batch inserts and an indexed incremental window for a dataset with stable keys and a verified source clock. Pilot it in parallel to the existing full refresh and compare full keyed results across late updates, ties and retries. Keep the target and its checkpoint in one transaction, or qualify a separate receipt/reconciliation protocol before using a different storage engine. Require a tested full-refresh rollback that restores data and checkpoint together. Use the static/mutable split only when the source retains rows long enough for promotion and history is immutable. Adopt DATE_BATCH only after proving equivalent output and an actual resource benefit for the workload. Avoid replacing a simpler STANDARD projection solely to enable batching.
+
+
+## Verify source identity and rebuild
+
+In each PostgreSQL database used for INCREMENTAL or STATIC_MUTABLE, have the source owner provision a stable, randomly generated UUID. Assign a distinct UUID to each independent logical source. Grant the extract role read access only. The following is an example for an approved source database. Generate and retain its UUID with the source's deployment records.
+
+```sql
+CREATE SCHEMA duckbridge_source;
+CREATE TABLE duckbridge_source.identity (
+    singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton),
+    source_id uuid NOT NULL
+);
+INSERT INTO duckbridge_source.identity (source_id) VALUES (gen_random_uuid());
+GRANT USAGE ON SCHEMA duckbridge_source TO extract_reader;
+GRANT SELECT ON duckbridge_source.identity TO extract_reader;
+```
+
+DuckBridge checks the marker in the same read-only snapshot as the change scan and persists the UUID with the cutoff. It never stores the DSN or credentials in the checkpoint. Credential rotation is supported when the role can still read the same marker. Failover is supported only to a continuation of the same logical source with the same marker and sufficient retained history for the existing cutoff and lookback. The marker establishes identity, so operators still need to verify replica catch-up and continuity before switching. Assign a new UUID to an independent restore, clone, or replacement database serving a different logical source.
+
+An existing v0.1.0 checkpoint retains its watermark and original data after upgrade, with an unverified source identity. A change run stops with `legacy_checkpoint_requires_rebuild`. A different UUID stops with `source_identity_mismatch`. Both failures preserve the prior publication. No automatic identity adoption or checkpoint deletion is performed.
+
+For a rebuild, pause writers and take matched native and metadata backups. Bootstrap the reviewed pipeline against the approved source into a **new** workspace and, when using control-plane orchestration, a **new** metadata database. Start early enough to reconstruct the complete required history. Compare counts, keys, Gold results and receipts, then cut over readers and worker configuration during maintenance. Keep the former workspace and metadata read-only for rollback. Restore the former configuration and pair together if verification fails. Never copy a checkpoint by itself or edit its identity to bypass validation. Catalog v5 requires this updated binary. Binary rollback requires the corresponding pre-upgrade workspace and metadata backup.
+
+DATE_BATCH retains a half-open upper bound for the 9999-12-31 sentinel by computing an otherwise unrepresentable Python bound in DuckDB. The exact upper date is persisted in native batch metrics.
