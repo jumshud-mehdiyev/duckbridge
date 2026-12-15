@@ -26,7 +26,7 @@ jobs:
           mypy src
           python -m build --wheel
       - name: Unit tests
-        run: python -m pytest tests/unit
+        run: python -m coverage run -m pytest tests/unit
       - name: Build pinned native qualification extension
         run: |
           bash scripts/build-postgres-extension.sh "$RUNNER_TEMP/duckbridge-ext"
@@ -41,7 +41,9 @@ jobs:
           echo "::add-mask::$DUCKBRIDGE_READER_PASSWORD"
           trap 'docker compose down -v' EXIT
           source examples/synthetic/local-env.sh
-          python -m pytest tests/integration
+          python -m coverage run -m pytest tests/integration
+          python -m coverage combine
+          python -m coverage report
           bash tests/wheel-smoke.sh dist/*.whl
 
   gold-serving:

@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 import time
 from datetime import datetime, timedelta
+from uuid import UUID
 
 import duckdb
 import psycopg
@@ -15,7 +16,7 @@ from .storage import RunError
 def extract(
     db: duckdb.DuckDBPyConnection, stage: str, dataset: Dataset, source: Source
 ) -> tuple[int, int | None]:
-    rows, count, _ = extract_window(db, stage, dataset, source)
+    rows, count, _, _ = extract_window(db, stage, dataset, source)
     return rows, count
 
 
@@ -25,7 +26,8 @@ def extract_window(
     dataset: Dataset,
     source: Source,
     prior: datetime | None = None,
-) -> tuple[int, int | None, datetime | None]:
+    expected_source: UUID | None = None,
+) -> tuple[int, int | None, datetime | None, UUID | None]:
     spec = dataset.extract
     assert spec is not None
     dsn = os.environ.get(source.dsn_env)
@@ -65,6 +67,25 @@ def extract_window(
                 [str(min(remaining_ms, source.statement_timeout_s * 1000))],
             )
 
+        source_id = None
+        if changes is not None:
+            apply_budget()
+            try:
+                identities = conn.execute(
+                    "SELECT source_id FROM duckbridge_source.identity WHERE singleton IS TRUE LIMIT 2"
+                ).fetchall()
+            except (
+                psycopg.errors.UndefinedTable,
+                psycopg.errors.InvalidSchemaName,
+                psycopg.errors.InsufficientPrivilege,
+                psycopg.errors.UndefinedColumn,
+            ):
+                raise RunError("source_identity_unavailable") from None
+            if len(identities) != 1 or not isinstance(identities[0][0], UUID):
+                raise RunError("source_identity_invalid")
+            source_id = identities[0][0]
+            if expected_source is not None and source_id != expected_source:
+                raise RunError("source_identity_mismatch")
         apply_budget()
         desc = conn.execute(projection + sql.SQL(" LIMIT 0")).description
         assert desc is not None
@@ -152,4 +173,4 @@ def extract_window(
                 streamed += len(batch)
     if time.monotonic() >= deadline:
         raise RunError("source_elapsed_timeout")
-    return streamed, source_count, checkpoint
+    return streamed, source_count, checkpoint, source_id

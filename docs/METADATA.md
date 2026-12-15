@@ -6,7 +6,7 @@ A control plane manages one native DuckDB workspace on one host. It can hold sev
 
 Use an isolated PostgreSQL 15 database and a role with privileges to create and update the `duckbridge_meta` schema. Use an environment variable named `DUCKBRIDGE_METADATA_DSN` for the control-plane connection. Each source connection stores only a `dsn_env` reference. Set those variables in the runner environment with the source DSNs. Use source accounts restricted to SELECT on approved synthetic schemas and relations. Keep credentials out of YAML, SQL assets, request keys, and stored metadata.
 
-Run `duckbridge metadata init` on a new metadata database and after installing a release that includes new migrations. The wheel includes the ordered SQL files under `duckbridge/migrations/`. PostgreSQL applies them under an advisory transaction lock and persists SHA-256 checksums. Init is repeatable and rejects unknown versions or modified applied migrations. Back up metadata and the DuckDB workspace before upgrading. Opening a catalog v1 or v2 workspace for writing upgrades it transactionally to v3, which includes the workspace identity, receipts, checkpoints, and date-batch progress. Existing runs remain readable. The migration does not infer receipts for old publications.
+Run `duckbridge metadata init` on a new metadata database and after installing a release that includes new migrations. The wheel includes the ordered SQL files under `duckbridge/migrations/`. PostgreSQL applies them under an advisory transaction lock and persists SHA-256 checksums. Init is repeatable and rejects unknown versions or modified applied migrations. Back up metadata and the DuckDB workspace before upgrading. Opening a supported older workspace for writing upgrades it transactionally to native catalog v5. Existing data, checkpoints and receipts remain readable. Old change checkpoints lack a verified source identity and require a rebuild before advancing. The migration does not infer receipts for old publications.
 
 Use a distinct deployment role for the metadata schema where possible. Runtime orchestration writes execution rows and receipts. Direct revisions to activated rows are unsupported. A loaded revision is checked against the import digest and rejected if its contents differ. The first execution binds the canonical workspace path to a UUID stored in DuckDB. Move or restore the workspace only under external maintenance control. A backup copy carries the same UUID, so never run two copies with one control plane.
 
@@ -76,3 +76,17 @@ duckbridge metadata reconcile --pipeline synthetic --request-key demo-001
 ```
 
 Reconciliation acquires both locks before classifying unfinished work. It uses the bound workspace identity, the pinned revision, and the original run's receipt. It can recover an older core-only commit after the latest table markers advance. Serving reconciliation additionally verifies that the mapped publication is still current. If the workspace or the local attempt record is missing, keep the outcome uncertain. Resolve workspace availability or identity before attempting another reconciliation. Reconciliation never reruns the pipeline. A completed request exits 0 on success or 3 on failure. Busy work exits 4. Recorded running, partial, and uncertain states exit 5. Ctrl-C exits 130.
+
+
+### Resolve a missing legacy attempt
+
+The runner persists a native attempt row before it commits the PostgreSQL RUNNING record. After process termination, a reconciler holding both locks can abandon an uncommitted attempt and apply the configured retry policy. A durable publication receipt still takes precedence and is never replayed automatically.
+
+An older runner could commit RUNNING before creating any native attempt row. If ordinary reconciliation returns `UNCERTAIN/local_attempt_missing`, pause workers and verify the original workspace and matched backups. Confirm from deployment and recovery evidence that this attempt never published. Absence from a restored or incomplete file alone cannot establish that fact. Use the exact run UUID from history:
+
+```sh
+duckbridge metadata reconcile --pipeline synthetic --request-key REQUEST \
+  --abandon-missing-attempt RUN_UUID
+```
+
+The command holds both locks and requires a matching uncertain run and workspace identity. It refuses a native attempt, native publication marker, or native or metadata receipt. It records `FAILED/operator_abandoned_missing_attempt`, which does not qualify for automatic retry. Leave unresolved outcomes uncertain when provenance cannot be established. If an operator later decides to run the work again, submit a new request only after verifying the source and target.

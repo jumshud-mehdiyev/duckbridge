@@ -10,7 +10,7 @@ import duckdb
 
 from .config import Plan, quote
 
-CATALOG_VERSION = 4
+CATALOG_VERSION = 5
 
 
 class BusyError(Exception):
@@ -102,7 +102,7 @@ def initialize(db: duckdb.DuckDBPyConnection) -> None:
         versions = db.execute(f"SELECT version FROM {catalog}.ops.catalog").fetchall()
         if not versions:
             db.execute(f"INSERT INTO {catalog}.ops.catalog VALUES (?)", [CATALOG_VERSION])
-        elif versions in ([(1,)], [(2,)], [(3,)]):
+        elif versions in ([(1,)], [(2,)], [(3,)], [(4,)]):
             db.execute(f"UPDATE {catalog}.ops.catalog SET version = ?", [CATALOG_VERSION])
         elif versions != [(CATALOG_VERSION,)]:
             raise RunError("unsupported_catalog_version")
@@ -140,6 +140,7 @@ def initialize(db: duckdb.DuckDBPyConnection) -> None:
                 fingerprint VARCHAR NOT NULL, run_id VARCHAR NOT NULL,
                 PRIMARY KEY (layer, target_table)
             );
+            ALTER TABLE {catalog}.ops.checkpoints ADD COLUMN IF NOT EXISTS source_id UUID;
             CREATE TABLE IF NOT EXISTS {catalog}.ops.date_batches (
                 run_id VARCHAR, dataset_id VARCHAR, ordinal INTEGER,
                 lower_date DATE, upper_date DATE, inserted_rows BIGINT, duration_ms BIGINT,

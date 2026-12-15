@@ -30,4 +30,9 @@ SELECT id, line, 1 + (id + line - 2) % 8, 1 + (id * line) % 4
 FROM generate_series(1, 36) AS id CROSS JOIN generate_series(1, 3) AS line;
 GRANT SELECT ON synthetic.customers, synthetic.products, synthetic.orders,
     synthetic.order_items TO duckbridge_reader;
+CREATE SCHEMA duckbridge_source;
+CREATE TABLE duckbridge_source.identity (singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton), source_id uuid NOT NULL);
+INSERT INTO duckbridge_source.identity (source_id) VALUES (gen_random_uuid());
+GRANT USAGE ON SCHEMA duckbridge_source TO duckbridge_reader;
+GRANT SELECT ON duckbridge_source.identity TO duckbridge_reader;
 COMMIT;

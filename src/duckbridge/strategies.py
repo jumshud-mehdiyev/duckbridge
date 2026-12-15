@@ -6,7 +6,7 @@ import hashlib
 import json
 import time
 from collections.abc import Callable
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 
 import duckdb
 
@@ -152,7 +152,7 @@ def apply_changes(
     ).hexdigest()
     saved = db.execute(
         f"""
-        SELECT watermark, fingerprint FROM {catalog}.ops.checkpoints
+        SELECT watermark, fingerprint, source_id FROM {catalog}.ops.checkpoints
         WHERE layer=? AND target_table=?
         """,
         [dataset.layer, dataset.table],
@@ -169,8 +169,13 @@ def apply_changes(
     if present != (saved is not None) or (saved is not None and fingerprint != saved[1]):
         raise RunError("change_checkpoint_contract_mismatch")
     prior = saved[0] if saved is not None else None
-    streamed, exact, cutoff = extract_window(db, delta, dataset, source, prior)
-    assert cutoff is not None
+    expected_source = saved[2] if saved is not None else None
+    if saved is not None and expected_source is None:
+        raise RunError("legacy_checkpoint_requires_rebuild")
+    streamed, exact, cutoff, source_id = extract_window(
+        db, delta, dataset, source, prior, expected_source
+    )
+    assert cutoff is not None and source_id is not None
     if db.execute(f"SELECT count(*) FROM {delta}").fetchone() != (streamed,) or (
         exact is not None and exact != streamed
     ):
@@ -193,9 +198,10 @@ def apply_changes(
         merge_static(db, dataset, spec, target, delta, prior, cutoff)
     db.execute(
         f"""
-        INSERT OR REPLACE INTO {catalog}.ops.checkpoints VALUES (?, ?, ?, ?, ?)
+        INSERT OR REPLACE INTO {catalog}.ops.checkpoints
+            (layer,target_table,watermark,fingerprint,run_id,source_id) VALUES (?, ?, ?, ?, ?, ?)
         """,
-        [dataset.layer, dataset.table, cutoff, fingerprint, run_id],
+        [dataset.layer, dataset.table, cutoff, fingerprint, run_id, source_id],
     )
     return target, streamed, exact
 
@@ -237,9 +243,14 @@ def date_transform(
             parameters = []
         else:
             lower = first + timedelta(days=index * spec.batch_days)
-            upper = lower + timedelta(days=spec.batch_days)
-            predicate = f"{column} >= ?::DATE AND {column} < ?::DATE"
-            parameters = [lower, upper]
+            if (date.max - lower).days < spec.batch_days:
+                # DuckDB's DATE range extends beyond the Python date range.
+                predicate = f"{column} >= ?::DATE AND {column} < (?::DATE + ?::INTEGER)"
+                parameters = [lower, lower, spec.batch_days]
+            else:
+                upper = lower + timedelta(days=spec.batch_days)
+                predicate = f"{column} >= ?::DATE AND {column} < ?::DATE"
+                parameters = [lower, upper]
         query = template.replace(BATCH_FILTER, predicate)
         started = time.monotonic()
         inserted = db.execute(
@@ -258,7 +269,7 @@ def date_transform(
         duration = round((time.monotonic() - started) * 1000)
         db.execute(
             f"""
-            INSERT INTO {catalog}.ops.date_batches VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO {catalog}.ops.date_batches VALUES (?, ?, ?, ?, coalesce(?::DATE, ?::DATE + ?::INTEGER), ?, ?, ?, ?)
             """,
             [
                 run_id,
@@ -266,6 +277,8 @@ def date_transform(
                 index + 1,
                 lower,
                 upper,
+                lower,
+                spec.batch_days,
                 inserted[0],
                 duration,
                 *resources,
