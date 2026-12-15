@@ -12,6 +12,13 @@ license-files = ["LICENSE"]
 requires-python = ">=3.12,<3.13"
 dependencies = ["duckdb==2.0.1", "psycopg[binary]==3.3.10", "PyYAML==6.0.2", "pydantic==2.11.9"]
 
+[project.urls]
+Homepage = "https://github.com/jumshud-mehdiyev/duckbridge"
+Documentation = "https://github.com/jumshud-mehdiyev/duckbridge/blob/main/README.md"
+Repository = "https://github.com/jumshud-mehdiyev/duckbridge"
+Issues = "https://github.com/jumshud-mehdiyev/duckbridge/issues"
+Changelog = "https://github.com/jumshud-mehdiyev/duckbridge/blob/main/CHANGELOG.md"
+
 [project.optional-dependencies]
 test = ["pytest==9.0.3", "coverage==7.18.0", "build==1.3.0", "ruff==0.13.2", "mypy==1.18.2", "types-PyYAML==6.0.12.20250915"]
 

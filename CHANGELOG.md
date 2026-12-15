@@ -1,6 +1,15 @@
 # Changelog
 
-## 0.1.0 candidate
+## Unreleased
+
+- Bind change checkpoints to a logical source UUID. Native catalog v5 preserves older checkpoints and requires an explicit rebuild before they advance.
+- Persist native attempt evidence before metadata acknowledges a claim. Add guarded legacy recovery and regressions for interrupted handoffs and serving acknowledgements.
+- Reserve scheduler request keys and skip historical collisions without blocking the queue.
+- Preserve half-open DATE_BATCH intervals for the 9999-12-31 sentinel.
+- Update build and test pins and combine coverage across parent and child processes.
+- Document deployment fit, trust boundaries, governance, and the source-prerelease installation path.
+
+## 0.1.0 source prerelease
 
 - Added a Python 3.12 wheel and CLI for YAML validation, planning, initialization, execution and run history.
 - Added native DuckDB Raw, Silver and Gold publication, typed PostgreSQL extraction, blocking quality checks, and atomic checkpoint and receipt updates.

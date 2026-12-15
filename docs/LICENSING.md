@@ -2,7 +2,7 @@
 
 ## Proposed source release
 
-This branch proposes Apache-2.0 for DuckBridge project-owned source. The standard license text is included in the package. Before approving the PR or distributing the source, the owner must confirm the right to license all contributions and examples, review existing copyright and attribution obligations, and approve the applicable notices. Git authorship and a synthetic-data policy do not establish copyright ownership. The branch is for review pending that approval.
+DuckBridge project-owned source is distributed under Apache-2.0. The standard license text is included in the wheel. Third-party dependencies keep their own terms. Review ownership and notices for any new contribution or artifact bundle.
 
 ## Dependency and distribution boundaries
 
@@ -22,7 +22,7 @@ This review covers the direct runtime dependencies, the sampled installed transi
 
 The PyPI JSON and Simple API endpoints both returned HTTP 404 for `duckbridge-etl` during review. Recheck availability before publishing. The name has not been reserved. DuckBridge, the `duckbridge` import, and the two CLI commands retain their names.
 
-Historical commits on main contain non-noreply author or committer metadata. Review those identities before changing visibility. To locate affected commits without printing addresses, use:
+Historical commits on main contain non-noreply author or committer metadata. Keep historical identity values out of release materials and review them with the owner before wider redistribution. To locate affected commits without printing addresses, use:
 
 ```sh
 git log origin/main --format='%h %ae %ce' |

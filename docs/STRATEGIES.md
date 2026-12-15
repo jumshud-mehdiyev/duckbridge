@@ -81,7 +81,7 @@ Change extractors stage their bounded source window, reconcile counts, and merge
 
 A prior target without a matching checkpoint or a changed identity, key, partition policy, or mapping fails closed. Tuning count mode, lookback, maximum window and empty policy does not reset the cutoff. Do not repoint a source DSN reference to a different logical source while reusing a checkpoint. Use a fresh workspace for a rebuild, validate it, then switch consumers under maintenance control. Back up and restore data and checkpoints together. A deliberate STANDARD full refresh of the same target replaces its contents and clears that target's change checkpoint. Enabling a change strategy again requires deliberate bootstrap in a fresh workspace. Metadata requests that lose acknowledgment still follow the receipt reconciliation workflow.
 
-The DuckDB writer upgrades existing v1/v2 catalogs to v3 transactionally. PostgreSQL `duckbridge metadata init` applies migration 002 for transform options. Extraction policy already uses revision-scoped JSON. The digest for an existing STANDARD revision remains stable.
+The DuckDB writer upgrades supported older native catalogs to v5 transactionally. PostgreSQL `duckbridge metadata init` applies migrations 001–004, including transform options. Extraction policy already uses revision-scoped JSON. The digest for an existing STANDARD revision remains stable.
 
 ## Synthetic benchmark and adoption
 
