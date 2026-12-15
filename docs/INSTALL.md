@@ -1,6 +1,6 @@
 # Installation, compatibility, and upgrades
 
-Build and install from a reviewed checkout using the [synthetic quickstart](../README.md#synthetic-quickstart). Install the explicit wheel path into a clean Python 3.12 environment. The project distribution name is already in use by a different PyPI project. The owner must resolve package naming and licensing before public distribution.
+Build and install from a reviewed checkout using the [synthetic quickstart](../README.md#synthetic-quickstart). Install the explicit wheel path into a clean Python 3.12 environment. Install the built `duckbridge_etl-0.1.0-py3-none-any.whl` from the checkout. The distribution name is `duckbridge-etl`, the import namespace is `duckbridge`, and both CLI names remain stable. For an earlier local candidate installed under the old distribution name, use a fresh virtual environment to avoid both distributions owning the same import and console scripts. Public index installation remains pending.
 
 | Component | Qualified version or scope |
 | --- | --- |
