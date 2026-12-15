@@ -1,0 +1,35 @@
+[build-system]
+requires = ["setuptools==80.9.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "duckbridge"
+version = "0.1.0"
+description = "Metadata-driven PostgreSQL to native DuckDB batch analytics"
+readme = "README.md"
+requires-python = ">=3.12,<3.13"
+dependencies = ["duckdb==2.0.1", "psycopg[binary]==3.3.10", "PyYAML==6.0.2", "pydantic==2.11.9"]
+
+[project.optional-dependencies]
+test = ["pytest==8.4.2", "build==1.3.0", "ruff==0.13.2", "mypy==1.18.2", "types-PyYAML==6.0.12.20250915"]
+
+[project.scripts]
+duckbridge = "duckbridge.cli:main"
+duckbridge-worker = "duckbridge.metadata_cli:worker_main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I"]
+
+[tool.setuptools.package-data]
+duckbridge = ["migrations/*.sql"]

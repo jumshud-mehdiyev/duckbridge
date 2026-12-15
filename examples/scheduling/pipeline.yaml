@@ -1,0 +1,11 @@
+# Imports as an immutable revision. Remove dependencies for cron-only scheduling.
+schedule:
+  timezone: America/New_York
+  window_start: "01:00"
+  window_end: "04:00"
+  enqueue_daily: false
+  dependencies: [airflow_upstream]
+  max_attempts: 3
+  retry_interval_s: 300
+  retry_on: [source_statement_timeout, interrupted_run]
+  log_retention_days: 30

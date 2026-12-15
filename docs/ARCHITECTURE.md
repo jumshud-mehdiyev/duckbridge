@@ -18,7 +18,7 @@ flowchart LR
     end
     E --> R
     C --> D[Native readers outside the ETL window]
-    D -. Candidate read-only access .-> F[Optional PostgreSQL serving]
+    D -. Optional read-only access .-> F[Optional PostgreSQL serving]
 ~~~
 
 ## Proposed repository layout
@@ -52,6 +52,10 @@ compose.yaml           Local synthetic PostgreSQL and runner profiles
 
 Use strict YAML parsing and typed validation. Reject unknown fields, duplicate IDs or keys, ambiguous mappings, out-of-root SQL paths, incompatible layers and dependency cycles. Column mappings name the source and target, type coercion and null behavior. Use deterministic topological sorting with stable ties and compute the downstream closure for a changed source and upstream prerequisites for a targeted run.
 
+### Implemented PostgreSQL control plane
+
+One PostgreSQL schema stores source and dataset revisions, named pipelines, ordered steps, serving mappings, and execution state for one local workspace. YAML import and PostgreSQL execution share the config compiler and dependency planner. An execution pins its revision, including SQL assets. Native DuckDB remains authoritative for publication. It writes an append-only receipt atomically with table replacements. A PostgreSQL session claim and the local writer lock guard reconciliation. A durable receipt can settle an interrupted acknowledgment after the current publication markers have advanced. See the [metadata schema and workflow](METADATA.md).
+
 ## Extraction and layers
 
 - Use psycopg 3 with named cursors and bounded fetch batches. Use read-only PostgreSQL REPEATABLE READ transactions per source table or configured source group. Read bounds and extract within the same snapshot. Default to one active read per physical source endpoint and one extraction worker. Bound connection acquisition, connect, statement, idle-in-transaction and elapsed extraction times. Aliases share a connection budget. Deployments with several workspaces must allocate their limits so the sum fits the database budget. Apply session timeouts, explicit projections, indexed predicates and per-source limits. Separate databases have independent snapshots.
@@ -59,6 +63,18 @@ Use strict YAML parsing and typed validation. Reject unknown fields, duplicate I
 - The cursor must update on every relevant change. Configure overlap and safety lag to cover commit delay and clock skew. Late commits or backdated updates beyond the replay band can be missed. Periodic reconciliation detects drift. For a given key, the current source snapshot row is authoritative within the window. Enforce unique source keys and deduplicate retry batches by their staging identity. Model tombstones as keyed rows with cursor and deletion flag. Apply deletion to current Raw/Silver/Gold state in the same workspace commit as checkpoint advancement. Preserve deletion markers through the replay window. A source that hard-deletes rows requires a complete authoritative refresh or a qualified change feed. Never infer deletes from absence in an incremental batch.
 - Raw preserves source names/types where supported and carries provenance. A keyed incremental merge updates a current raw relation. Silver standardizes names, types, keys and business rules. Gold exposes tested analytical contracts. Start with deterministic Silver and Gold rebuilds, then add incremental transformations after correctness and workload evidence.
 - Treat source counts as opt-in promotion checks on large sources. Count extracted rows while streaming and reconcile against staging, rejected rows, and publish totals. Use targeted exact counts or tolerances when configured. For different source snapshots, record each extraction time and allow freshness/skew quality rules.
+
+### Implemented advanced strategies
+
+Psycopg change extractors stage a bounded source snapshot and apply key-based changes to the native Raw table inside the publication transaction. Incremental cutoffs and static promotion boundaries stay in the same DuckDB commit as downstream tables and receipts. DATE_BATCH adds a validated row-local projection over one dependency and records half-open batch progress with publication. See the [strategy contracts and recovery workflow](STRATEGIES.md).
+
+### Native extraction qualification
+
+YAML v1 models engine, load type and strategy independently. `FULL_REFRESH` with `STANDARD` supports the existing psycopg extractor, native read-only ATTACH plus CTAS, and reviewed explicit `postgres_query` SELECTs. Native paths are explicit opt-ins. The PostgreSQL extension must match DuckDB 2.0.1 and pass the configured digest check. Signed distribution is still an open deployment gate. Test builds use the pinned upstream extension in an isolated worker with unsigned loading allowed specifically for the verified local artifact.
+
+The writer acquires the usual lock first and prepares native Raw candidates in a subprocess before running configured transformation and quality SQL. The worker loads the extension, attaches with PostgreSQL read-only REPEATABLE READ, and closes after writing a native scratch database. The writer imports using generated SQL, detaches the scratch catalog, and disables external access and locks configuration before evaluating configured SQL. No PostgreSQL extension or source catalog is loaded into the transformation connection. All final tables and successful run metadata use the original single DuckDB publication transaction.
+
+EXACT uses a single native source connection, disables CTID parallel scanning, checks the remote read-only REPEATABLE READ state, and executes count and scan in one explicit transaction. An integration probe inserts a source row while the count is blocked and verifies the later scan still observes the count snapshot. NONE omits the independent count and still reconciles native worker rows against imported staging rows. A subprocess deadline, PostgreSQL connection/statement/idle timeouts, and client-disconnect checks bound native failures. Ordinary cancellation or failure removes scratch files. A hard process kill can leave scratch files for operator cleanup; DuckDB publication recovery remains independent of them. Memory and spill limits are per engine connection and do not cap aggregate process RSS or the size of native candidate files.
 
 ## Execution and publication
 
@@ -102,13 +118,13 @@ Default to a single host with local durable storage. Use an OS advisory lock for
 
 Use Docker Compose with one or two isolated synthetic PostgreSQL instances for development. Cron or a system timer can launch the CLI on a small VM or existing machine with persistent workspace and backups. Keep one owner for each workspace when Airflow invokes the CLI through a dedicated worker or service. Independent workspaces may run in parallel within host budgets. Use the scheduler for retry timing and overlap control and retain lock and idempotency checks in DuckBridge. Drop external integrations from minimal deployments.
 
-Provide CLI operations for `config validate`, `plan`, `init`, `migrate`, `run`, `history`, `status`, and `replay`. Define machine-readable output and stable exit codes for validation, runtime failure and busy conditions. Back up after quiescing the writer or through an engine-supported consistent backup process. Test restore against the catalog and WAL behavior of the pinned version. See [serving decisions](DECISIONS.md) for the PostgreSQL access boundary.
+The standalone CLI provides `config validate`, `plan`, `init`, `run` and `history`. Metadata initialization applies control-plane migrations. Metadata execution and reconciliation use stable request keys and return structured outcomes. See [metadata](METADATA.md) for exit codes. Back up after quiescing the writer or through an engine-supported consistent backup process. Test restore against the catalog and WAL behavior of the pinned version. See [serving decisions](DECISIONS.md) for the PostgreSQL access boundary.
 
 ## Reader and writer coordination
 
 Use a single local runner and a single DuckDB catalog. Open the file for writing after acquiring the workspace lock and before contacting any source. A second pipeline invocation returns busy. When an unexpected analytical reader holds a DuckDB file lock, retry the open with bounded backoff within the run deadline. Exit busy if the file remains locked. Never terminate an analytical session or change published data or checkpoints because of a lock conflict. Log the workspace, lock category, elapsed wait and retry count without credentials. Close all DuckDB handles before releasing writer ownership.
 
-Run separate analytical processes in read-only mode while ETL is idle. Multiple read-only processes may coexist subject to the pinned engine and adapter behavior. Native Gold is read at stable table names after the writer closes. Optional PostgreSQL serving reads the same native file and must pass its own qualification. The runner has no adapter configuration, storage backend interface, separate activation step or server process. DuckDB owns the data and checkpoint transaction. Source PostgreSQL snapshots are read-only and independent.
+Run separate analytical processes in read-only mode while ETL is idle. Multiple read-only processes may coexist subject to the pinned engine and adapter behavior. Native Gold is read at stable table names after the writer closes. Optional PostgreSQL serving connects to the same native file using a separately installed, pinned FDW. Metadata applies catalog effects after native publication and reconciles partial results. The runner enforces native schema guards without connecting to the serving database. See [Gold serving](SERVING.md). DuckDB owns the data and checkpoint transaction. Source PostgreSQL snapshots are read-only and independent.
 
 ## Evolution and operational contracts
 

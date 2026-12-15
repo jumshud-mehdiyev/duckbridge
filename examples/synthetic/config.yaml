@@ -1,0 +1,74 @@
+version: 1
+workspace:
+  path: state/analytics.duckdb
+  busy_timeout_ms: 250
+sources:
+  - id: synthetic
+    dsn_env: DUCKBRIDGE_SYNTHETIC_DSN
+    batch_size: 16
+datasets:
+  - id: raw_customers
+    layer: raw
+    table: customers
+    extract: {connection: synthetic, schema_name: synthetic, table: customers, exact_count: true}
+    columns:
+      - {source: id, target: id, type: INTEGER, nullable: false}
+      - {source: name, target: name, type: VARCHAR, nullable: false}
+    rules:
+      - {id: customer_key, kind: unique, columns: [id]}
+  - id: raw_products
+    layer: raw
+    table: products
+    extract: {connection: synthetic, schema_name: synthetic, table: products, exact_count: true}
+    columns:
+      - {source: id, target: id, type: INTEGER, nullable: false}
+      - {source: name, target: name, type: VARCHAR, nullable: false}
+      - {source: price, target: price, type: "DECIMAL(10,2)", nullable: false}
+  - id: raw_orders
+    layer: raw
+    table: orders
+    extract: {connection: synthetic, schema_name: synthetic, table: orders, exact_count: true}
+    columns:
+      - {source: id, target: id, type: INTEGER, nullable: false}
+      - {source: customer_id, target: customer_id, type: INTEGER, nullable: false}
+      - {source: ordered_at, target: ordered_at, type: TIMESTAMPTZ, nullable: false}
+  - id: raw_order_items
+    layer: raw
+    table: order_items
+    extract: {connection: synthetic, schema_name: synthetic, table: order_items, exact_count: true}
+    columns:
+      - {source: order_id, target: order_id, type: INTEGER, nullable: false}
+      - {source: line_no, target: line_no, type: INTEGER, nullable: false}
+      - {source: product_id, target: product_id, type: INTEGER, nullable: false}
+      - {source: quantity, target: quantity, type: INTEGER, nullable: false}
+  - id: silver_order_items
+    layer: silver
+    table: order_items
+    depends_on: [raw_customers, raw_orders, raw_order_items, raw_products]
+    sql: sql/order_items.sql
+    columns:
+      - {source: order_id, target: order_id, type: INTEGER, nullable: false}
+      - {source: line_no, target: line_no, type: INTEGER, nullable: false}
+      - {source: customer_id, target: customer_id, type: INTEGER, nullable: false}
+      - {source: customer_name, target: customer_name, type: VARCHAR, nullable: false}
+      - {source: product_id, target: product_id, type: INTEGER, nullable: false}
+      - {source: ordered_at, target: ordered_at, type: TIMESTAMPTZ, nullable: false}
+      - {source: quantity, target: quantity, type: INTEGER, nullable: false}
+      - {source: line_total, target: net_amount, type: "DECIMAL(14,2)", nullable: false}
+    rules:
+      - {id: line_key, kind: unique, columns: [order_id, line_no]}
+      - {id: nonempty_lines, kind: row_count, minimum: 1}
+      - {id: positive_quantities, kind: sql, sql: sql/positive_quantities.sql}
+  - id: gold_customer_sales
+    layer: gold
+    table: customer_sales
+    depends_on: [silver_order_items]
+    sql: sql/customer_sales.sql
+    columns:
+      - {source: customer_id, target: customer_id, type: INTEGER, nullable: false}
+      - {source: customer_name, target: customer_name, type: VARCHAR, nullable: false}
+      - {source: order_count, target: order_count, type: BIGINT, nullable: false}
+      - {source: line_count, target: line_count, type: BIGINT, nullable: false}
+      - {source: revenue, target: revenue, type: "DECIMAL(18,2)", nullable: false}
+    rules:
+      - {id: sales_key, kind: unique, columns: [customer_id]}

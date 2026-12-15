@@ -1,0 +1,14 @@
+# Changelog
+
+## 0.1.0 candidate
+
+- Added a Python 3.12 wheel and CLI for YAML validation, planning, initialization, execution and run history.
+- Added native DuckDB Raw, Silver and Gold publication, typed PostgreSQL extraction, blocking quality checks, and atomic checkpoint and receipt updates.
+- Added versioned PostgreSQL metadata, pipeline and revision selection, idempotent execution requests, and reconciliation of ambiguous and partial outcomes.
+- Added incremental and static/mutable extraction with psycopg, and a restricted DATE_BATCH projection strategy.
+- Added one-shot scheduling, external dependency events, bounded retries, logs, and optional scheduler examples.
+- Added opt-in native PostgreSQL extraction and read-only PostgreSQL foreign tables over approved Gold datasets.
+- Hardened compatibility batch inserts, extension artifact staging, queue buffering, resource diagnostics and quality result bounds.
+- Added synthetic 1M and 10M scale qualification, failure drills, installed-wheel verification, and independent Gold-serving CI.
+
+See the [candidate decision and limitations](docs/RELEASE_CANDIDATE.md) and [upgrade instructions](docs/INSTALL.md).
