@@ -386,7 +386,7 @@ def analytical(path, source, budgets, n, case, repetition, timed_samples):
             if not timed_samples and name not in {"count", "joined_daily"}:
                 continue
             results = {}
-            count = budgets.repetitions if timed_samples else 1
+            count = (budgets.query_repetitions or budgets.repetitions) if timed_samples else 1
             for engine, db_conn, text in (
                 ("postgres", pg, f"WITH enriched AS ({silver}) " + query),
                 ("duckdb", db, f"WITH {raw}, enriched AS ({silver}) " + query),
@@ -475,7 +475,7 @@ def fdw_query(path, expected, budgets, repetition):
         """).fetchone() != ("f", None):
             raise AssertionError("FDW catalog contains a physical relation")
         samples = []
-        for _ in range(budgets.repetitions):
+        for _ in range(budgets.query_repetitions or budgets.repetitions):
             started = time.perf_counter()
             rows = pg.execute("SELECT * FROM public.large_scale_daily" + ORDER).fetchall()
             samples.append(time.perf_counter() - started)
@@ -610,6 +610,7 @@ def main():
     parser.add_argument("--scratch", type=Path)
     parser.add_argument("--assess-only", action="store_true")
     parser.add_argument("--repetitions", type=int, default=3)
+    parser.add_argument("--query-repetitions", type=int, help="samples per published trial")
     parser.add_argument("--threads", type=int, default=2)
     parser.add_argument("--memory", type=int, default=1024)
     parser.add_argument("--spill", type=int, default=1024)
@@ -634,6 +635,8 @@ def main():
         return
     if min(args.repetitions, args.threads, args.timeout, args.batch) < 1 or args.timeout > 3600:
         parser.error("positive budgets required, with timeout at most 3600 seconds")
+    if args.query_repetitions is not None and args.query_repetitions < 1:
+        parser.error("query repetitions must be positive")
     if args.batch > 100_000 or args.threads > 64:
         parser.error("use at most 100000 rows per source batch and 64 DuckDB threads")
     if not 128 <= args.memory <= 1_048_576 or not 1 <= args.spill <= 1_048_576:

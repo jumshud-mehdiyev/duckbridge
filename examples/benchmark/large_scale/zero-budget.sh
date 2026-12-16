@@ -42,7 +42,7 @@ case "$profile" in
     retry)
         options=(--threads 4 --memory 8192 --spill 22528 --engines attach
                  --measured-envelope --omit-change-indexes --timeout 2400)
-        run_case scale-50-retry --millions 50 --repetitions 3 "${options[@]}"
+        run_case scale-50-retry --millions 50 --repetitions 3 --query-repetitions 1 "${options[@]}"
         # Retain the larger capacity decision, even when the budget declines it.
         for scale in 75 100; do
             benchmark --millions "$scale" --assess-only "${options[@]}" \
