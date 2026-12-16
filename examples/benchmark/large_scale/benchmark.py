@@ -13,10 +13,12 @@ import subprocess
 import sys
 import time
 from collections import defaultdict
+from contextlib import contextmanager
 from datetime import timedelta
 from pathlib import Path
 from statistics import median
 from tempfile import TemporaryDirectory
+from threading import Event, Thread
 from unittest.mock import patch
 from uuid import uuid4
 
@@ -58,6 +60,35 @@ INSERT = (ASSETS / "insert.sql").read_text()
 
 def emit(**record):
     print(json.dumps(record, default=str, sort_keys=True), flush=True)
+
+
+@contextmanager
+def disk_watch(scratch):
+    """Apply the same reserve during seeding, index builds, ETL and verification."""
+    stop = Event()
+    free_min = shutil.disk_usage(scratch).free
+
+    def watch():
+        nonlocal free_min
+        while not stop.wait(0.25):
+            free_min = min(free_min, shutil.disk_usage(scratch).free)
+            if free_min < RESERVE:
+                os.kill(os.getpid(), signal.SIGINT)
+                return
+
+    watcher = Thread(target=watch, daemon=True)
+    watcher.start()
+    try:
+        yield
+    finally:
+        stop.set()
+        watcher.join()
+        emit(
+            kind="disk_watch",
+            sampled_disk_free_min_bytes=free_min,
+            disk_reserve_bytes=RESERVE,
+            reserve_reached=free_min < RESERVE,
+        )
 
 
 def fixture(pg, n, batch, scratch, *, omit_change_indexes):
@@ -645,7 +676,8 @@ def main():
     with psycopg.connect(owner, autocommit=True) as pg:
         pg.execute(sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(SCHEMA)))
         try:
-            execute(pg, args, rows, extension, source)
+            with disk_watch(args.scratch):
+                execute(pg, args, rows, extension, source)
         except Exception as exc:
             emit(kind="failure", case="run", error_class=type(exc).__name__)
             raise
