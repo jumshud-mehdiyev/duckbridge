@@ -379,7 +379,18 @@ def publication(path, budgets):
         }
 
 
-def analytical(path, source, budgets, n, case, repetition, timed_samples, *, compare_plans=False):
+def analytical(
+    path,
+    source,
+    budgets,
+    n,
+    case,
+    repetition,
+    timed_samples,
+    *,
+    compare_plans=False,
+    reference=None,
+):
     with psycopg.connect(source, autocommit=True) as pg, native_db(path, budgets) as db:
         pg.execute("SET default_transaction_read_only=on")
         pg.execute("SET TIME ZONE 'UTC'")

@@ -38,6 +38,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/qualification"
           bash examples/benchmark/large_scale/runner-space.sh | tee "$RUNNER_TEMP/qualification/reclamation.jsonl"
           python -m pip install '.[test]'
+          ruff check src examples/benchmark/large_scale
           git worktree add --detach "$RUNNER_TEMP/baseline" f46e3db
           build=$(mktemp -d "$RUNNER_TEMP/qual-scanner.XXXXXX")
           trap 'rm -rf -- "$build"' EXIT
