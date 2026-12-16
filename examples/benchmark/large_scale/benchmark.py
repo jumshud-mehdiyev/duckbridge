@@ -41,7 +41,7 @@ from duckbridge import runner
 from duckbridge.config import load_config
 from duckbridge.storage import RunError, initialize, writer
 
-SCALES = (1, 10, 50, 100, 300, 500, 1000)
+SCALES = (1, 10, 20, 30, 50, 75, 100, 300, 500, 1000)
 ENGINES = ("psycopg", "attach", "postgres_query")
 SOURCE = "DUCKBRIDGE_SYNTHETIC_DSN"
 ORDER = " ORDER BY event_day, segment, channel, status"
@@ -60,7 +60,7 @@ def emit(**record):
     print(json.dumps(record, default=str, sort_keys=True), flush=True)
 
 
-def fixture(pg, n, batch, scratch):
+def fixture(pg, n, batch, scratch, *, omit_change_indexes):
     pg.execute(sql.SQL("SET search_path TO {}").format(sql.Identifier(SCHEMA)))
     pg.execute("SET TIME ZONE 'UTC'")
     pg.execute("SET statement_timeout = '30min'")
@@ -74,8 +74,9 @@ def fixture(pg, n, batch, scratch):
         "SELECT date_trunc('day', clock_timestamp()) - interval '1 hour'"
     ).fetchone()[0]
     seed(pg, 1, n, batch, n - n // 20, recent, recent, scratch)
-    pg.execute("CREATE INDEX events_changes ON events (changed_at, event_no)")
-    pg.execute("CREATE INDEX events_period ON events (event_at, event_no)")
+    if not omit_change_indexes:
+        pg.execute("CREATE INDEX events_changes ON events (changed_at, event_no)")
+        pg.execute("CREATE INDEX events_period ON events (event_at, event_no)")
     for table in RELATIONS:
         pg.execute(sql.SQL("ANALYZE {}").format(sql.Identifier(table)))
     pg.execute(
@@ -231,6 +232,7 @@ def trial(pg, path, timeout, container, inject=False):
     source_sessions = parallel_workers = 0
     memory = counter(CGROUP / "memory.current")
     start = time.monotonic()
+    free_min = shutil.disk_usage(root).free
     with log.open("w") as out:
         job = subprocess.Popen(
             [sys.executable, __file__, "--worker", str(path), *(["--inject"] if inject else [])],
@@ -243,7 +245,8 @@ def trial(pg, path, timeout, container, inject=False):
             while job.poll() is None:
                 if time.monotonic() - start > timeout:
                     raise TimeoutError("ETL worker timed out")
-                if shutil.disk_usage(root).free < RESERVE:
+                free_min = min(free_min, shutil.disk_usage(root).free)
+                if free_min < RESERVE:
                     raise RuntimeError("disk reserve reached during ETL")
                 sampled = file_peaks(root)
                 peaks = {key: max(n, sampled[key]) for key, n in peaks.items()}
@@ -257,6 +260,14 @@ def trial(pg, path, timeout, container, inject=False):
             if job.returncode:
                 log_text = log.read_text().strip()
                 detail = json.loads(log_text).get("diagnostic") if log_text else None
+                emit(
+                    kind="failed_worker",
+                    diagnostic=detail or "worker_error",
+                    elapsed_s=time.monotonic() - start,
+                    sampled_file_peak_bytes=peaks,
+                    sampled_cgroup_memory_peak_bytes=memory,
+                    sampled_disk_free_min_bytes=free_min,
+                )
                 raise RuntimeError(
                     f"ETL worker exited {job.returncode}: {detail or 'worker_error'}"
                 )
@@ -273,6 +284,7 @@ def trial(pg, path, timeout, container, inject=False):
         "source_container_cpu_seconds": (
             (source_cpu_after - source_cpu) / 1e6 if source_cpu is not None else None
         ),
+        "sampled_disk_free_min_bytes": min(free_min, shutil.disk_usage(root).free),
         "main_file_bytes": (root / "out.duckdb").stat().st_size,
         "sampled_file_peak_bytes": {key: max(n, final_sizes[key]) for key, n in peaks.items()},
         "sampled_cgroup_memory_peak_bytes": memory,
@@ -496,12 +508,16 @@ def report_trial(pg, path, args, case, repetition, *, inject=False):
 
 def execute(pg, args, rows, extension, source):
     started = time.perf_counter()
-    recent = fixture(pg, rows, args.batch, args.scratch)
+    recent = fixture(
+        pg, rows, args.batch, args.scratch, omit_change_indexes=args.omit_change_indexes
+    )
     emit(
         kind="source",
         generation_seconds=time.perf_counter() - started,
         mutable_anchor=recent,
         requested_rows=rows,
+        change_indexes=not args.omit_change_indexes,
+        disk_free_after_seed_bytes=shutil.disk_usage(args.scratch).free,
         **source_manifest(pg),
     )
     for rep in range(1, args.repetitions + 1):
@@ -573,6 +589,8 @@ def main():
     parser.add_argument("--fdw-mount", type=Path)
     parser.add_argument("--postgres-container")
     parser.add_argument("--full-only", action="store_true")
+    parser.add_argument("--measured-envelope", action="store_true")
+    parser.add_argument("--omit-change-indexes", action="store_true")
     parser.add_argument("--worker", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--inject", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
@@ -589,9 +607,18 @@ def main():
         parser.error("use at most 100000 rows per source batch and 64 DuckDB threads")
     if not 128 <= args.memory <= 1_048_576 or not 1 <= args.spill <= 1_048_576:
         parser.error("memory must be at least 128 MiB and spill must be positive")
+    if not args.full_only and (args.measured_envelope or args.omit_change_indexes):
+        parser.error("the measured envelope and reduced index layout require --full-only")
     args.scratch = (args.scratch or Path.cwd()).resolve(strict=True)
     rows = args.millions * 1_000_000
-    capacity = assess(args.scratch, rows, args.spill, args.memory, args.timeout)
+    capacity = assess(
+        args.scratch,
+        rows,
+        args.spill,
+        args.memory,
+        args.timeout,
+        measured_envelope=args.measured_envelope,
+    )
     emit(kind="environment", requested_rows=rows, duckdb=duckdb.__version__, **capacity)
     if args.assess_only:
         return
