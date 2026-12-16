@@ -11,8 +11,11 @@ RESERVE = 2 * GIB
 # Planning envelopes, not measured bytes per row. Include index build and updates.
 BYTES_PER_ROW = {
     "postgres_heap_indexes": 550,
-    "postgres_wal_and_temp": 550,
-    "duckdb_final_staging_wal_and_native_scratch": 1100,
+    "postgres_wal": 350,
+    "postgres_temp": 200,
+    "duckdb_published": 300,
+    "duckdb_staging_and_native_scratch": 600,
+    "duckdb_wal": 200,
 }
 
 
