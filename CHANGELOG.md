@@ -1,13 +1,15 @@
 # Changelog
 
-## Unreleased
+## 0.1.1 source prerelease
 
 - Bind change checkpoints to a logical source UUID. Native catalog v5 preserves older checkpoints and requires an explicit rebuild before they advance.
 - Persist native attempt evidence before metadata acknowledges a claim. Add guarded legacy recovery and regressions for interrupted handoffs and serving acknowledgements.
 - Reserve scheduler request keys and skip historical collisions without blocking the queue.
-- Preserve half-open DATE_BATCH intervals for the 9999-12-31 sentinel.
+- Include the 9999-12-31 sentinel in DATE_BATCH results and preserve half-open intervals wherever the exclusive upper bound is representable.
 - Update build and test pins and combine coverage across parent and child processes.
-- Document deployment fit, trust boundaries, governance, and the source-prerelease installation path.
+- Document deployment fit, trust boundaries and governance. Add a reproducible source installation, Python runtime SBOM, and CI coverage of the README quickstart.
+
+Before upgrading, pause scheduling and back up the workspace and metadata. Catalog v5 preserves existing v0.1.0 checkpoints. Checkpoints without a verified source identity require a controlled rebuild before change extraction resumes. See the [upgrade instructions](docs/INSTALL.md#upgrade-from-a-pre-release-checkout).
 
 ## 0.1.0 source prerelease
 
