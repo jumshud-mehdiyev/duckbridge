@@ -18,6 +18,7 @@ from pathlib import Path
 from statistics import median
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
+from uuid import uuid4
 
 import duckdb
 import psycopg
@@ -38,7 +39,7 @@ from psycopg.conninfo import conninfo_to_dict, make_conninfo
 
 from duckbridge import runner
 from duckbridge.config import load_config
-from duckbridge.storage import initialize, writer
+from duckbridge.storage import RunError, initialize, writer
 
 SCALES = (1, 10, 50, 100, 300, 500, 1000)
 ENGINES = ("psycopg", "attach", "postgres_query")
@@ -188,7 +189,7 @@ def worker(path, inject):
             timed("violations"),
         ):
             try:
-                runner.run_locked(db, plan, "benchmark", progress=progress, before_commit=precommit)
+                runner.run_locked(db, plan, uuid4().hex, progress=progress, before_commit=precommit)
                 if inject:
                     raise AssertionError("benchmark fault did not prevent publication")
                 failed = False
@@ -254,7 +255,11 @@ def trial(pg, path, timeout, container, inject=False):
                     memory = max(memory or 0, current)
                 time.sleep(0.2)
             if job.returncode:
-                raise RuntimeError(f"ETL worker exited {job.returncode}")
+                log_text = log.read_text().strip()
+                detail = json.loads(log_text).get("diagnostic") if log_text else None
+                raise RuntimeError(
+                    f"ETL worker exited {job.returncode}: {detail or 'worker_error'}"
+                )
         finally:
             if job.poll() is None:
                 os.killpg(job.pid, signal.SIGKILL)
@@ -572,7 +577,11 @@ def main():
     parser.add_argument("--inject", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.worker:
-        worker(args.worker, args.inject)
+        try:
+            worker(args.worker, args.inject)
+        except RunError as exc:
+            emit(kind="worker_failure", diagnostic=str(exc))
+            raise SystemExit(1) from None
         return
     if min(args.repetitions, args.threads, args.timeout, args.batch) < 1 or args.timeout > 3600:
         parser.error("positive budgets required, with timeout at most 3600 seconds")
