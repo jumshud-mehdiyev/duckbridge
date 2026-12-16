@@ -319,6 +319,19 @@ def analytical(path, source, budgets, n, case, repetition, timed_samples):
         pg.execute("SET work_mem='32MB'")
         pg.execute("SET max_parallel_workers_per_gather=0")
         pg.execute(sql.SQL("SET search_path TO {}").format(sql.Identifier(SCHEMA)))
+        sample_ids = sorted({1, 17, 23, n, max(1, n - 1)})
+        fields = ", ".join(RELATIONS["events"])
+        # These rows exercise NULL payloads and decimals, UUID projections and timestamps.
+        pg_sample = pg.execute(
+            f"SELECT {fields} FROM events WHERE event_no=ANY(%s) ORDER BY event_no",
+            [sample_ids],
+        ).fetchall()
+        db_sample = db.execute(
+            f"SELECT {fields} FROM raw.events WHERE event_no=ANY(?) ORDER BY event_no",
+            [sample_ids],
+        ).fetchall()
+        if pg_sample != db_sample or len(pg_sample) != len(sample_ids):
+            raise AssertionError("source and Raw sample mismatch")
         raw = ", ".join(f"{name} AS (SELECT * FROM raw.{name})" for name in RELATIONS)
         silver = (ASSETS / "silver.sql").read_text().strip()
         for name, query in QUERIES.items():
@@ -385,6 +398,11 @@ def fdw_query(path, expected, budgets, repetition):
         raise ValueError("FDW must use the separate loopback synthetic fixture")
     with psycopg.connect(dsn) as pg:
         pg.execute("CREATE EXTENSION IF NOT EXISTS duckdb_fdw VERSION '2.0.2'")
+        if pg.execute("""
+            SELECT extversion, duckdb_fdw_runtime_fingerprint()->>'duckdb_version'
+            FROM pg_extension WHERE extname='duckdb_fdw'
+        """).fetchone() != ("2.0.2", "v2.0.1"):
+            raise ValueError("unexpected duckdb_fdw or libduckdb version")
         pg.execute("SELECT set_config('statement_timeout', %s, false)", [f"{budgets.timeout}s"])
         pg.execute("SET duckdb_fdw.keep_connection=off")
         path.chmod(0o644)
@@ -557,6 +575,8 @@ def main():
         return
     if min(args.repetitions, args.threads, args.timeout, args.batch) < 1 or args.timeout > 3600:
         parser.error("positive budgets required, with timeout at most 3600 seconds")
+    if args.batch > 100_000 or args.threads > 64:
+        parser.error("use at most 100000 rows per source batch and 64 DuckDB threads")
     if not 128 <= args.memory <= 1_048_576 or not 1 <= args.spill <= 1_048_576:
         parser.error("memory must be at least 128 MiB and spill must be positive")
     args.scratch = (args.scratch or Path.cwd()).resolve(strict=True)

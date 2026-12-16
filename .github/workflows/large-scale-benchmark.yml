@@ -27,6 +27,8 @@ jobs:
           ruff format --check examples/benchmark/large_scale
       - name: Build native scanner
         run: bash scripts/build-postgres-extension.sh "$RUNNER_TEMP/scanner"
+      - name: Build pinned local Gold serving adapter
+        run: bash scripts/build-serving-fdw.sh "$RUNNER_TEMP/benchmark-fdw"
       - name: Run three repetitions against 1M physical rows
         env:
           COMPOSE_PROJECT_NAME: duckbridge-benchmark
@@ -35,9 +37,13 @@ jobs:
           export DUCKBRIDGE_READER_PASSWORD=$(python -c 'import secrets; print(secrets.token_hex(24))')
           echo "::add-mask::$DUCKBRIDGE_ADMIN_PASSWORD"
           echo "::add-mask::$DUCKBRIDGE_READER_PASSWORD"
-          trap 'docker compose down -v' EXIT
+          trap 'docker rm -fv duckbridge-benchmark-gold >/dev/null 2>&1 || true; docker compose down -v' EXIT
           source examples/synthetic/local-env.sh
-          python examples/benchmark/large_scale/benchmark.py --millions 1 --repetitions 3             --scratch "$RUNNER_TEMP" --postgres-container "$(docker compose ps -q postgres)"             --extension "$RUNNER_TEMP/scanner/build/extension/postgres_scanner/postgres_scanner.duckdb_extension"             | tee "$RUNNER_TEMP/physical-1m.jsonl"
+          mkdir "$RUNNER_TEMP/benchmark-work"
+          source scripts/start-serving-fixture.sh
+          start_serving_fixture "$RUNNER_TEMP/benchmark-fdw" "$RUNNER_TEMP/benchmark-work" duckbridge-benchmark-gold
+          python examples/benchmark/large_scale/benchmark.py --millions 1 --repetitions 3             --scratch "$RUNNER_TEMP/benchmark-work" --fdw-mount /workspace_ro \
+            --postgres-container "$(docker compose ps -q postgres)"             --extension "$RUNNER_TEMP/scanner/build/extension/postgres_scanner/postgres_scanner.duckdb_extension"             | tee "$RUNNER_TEMP/physical-1m.jsonl"
           python examples/benchmark/large_scale/summarize.py "$RUNNER_TEMP/physical-1m.jsonl"             | tee "$RUNNER_TEMP/physical-1m-summary.json"
       - name: Retain raw measurements and failures
         if: always()
