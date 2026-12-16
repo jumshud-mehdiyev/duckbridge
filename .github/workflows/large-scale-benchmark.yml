@@ -16,6 +16,12 @@ jobs:
   physical-event-profile:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { millions: 1, repetitions: 3, memory: 1024, spill: 1024, mode: '' }
+          - { millions: 10, repetitions: 1, memory: 4096, spill: 8192, mode: '--full-only' }
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
@@ -30,7 +36,7 @@ jobs:
         run: bash scripts/build-postgres-extension.sh "$RUNNER_TEMP/scanner"
       - name: Build pinned local Gold serving adapter
         run: bash scripts/build-serving-fdw.sh "$RUNNER_TEMP/benchmark-fdw"
-      - name: Qualify 1M rows and assess the 10M pilot
+      - name: Run the capacity-checked physical profile
         env:
           COMPOSE_PROJECT_NAME: duckbridge-benchmark
         run: |
@@ -50,18 +56,18 @@ jobs:
               --postgres-container "$(docker compose ps -q postgres)" \
               --extension "$RUNNER_TEMP/scanner/build/extension/postgres_scanner/postgres_scanner.duckdb_extension" "$@"
           }
-          summarize() {
-            python examples/benchmark/large_scale/summarize.py "$RUNNER_TEMP/physical-$1.jsonl" \
-              | tee "$RUNNER_TEMP/physical-$1-summary.json"
-          }
-          benchmark --millions 1 --repetitions 3 | tee "$RUNNER_TEMP/physical-1m.jsonl"
-          summarize 1m
-          benchmark --millions 10 --memory 1536 --spill 2048 --assess-only \
-            | tee "$RUNNER_TEMP/physical-10m-capacity.jsonl"
-          if python -c 'import json, sys; a = json.load(sys.stdin); sys.exit(not (a["memory_budget_ok"] and a["disk_planning_max_rows"] >= 10_000_000))' < "$RUNNER_TEMP/physical-10m-capacity.jsonl"; then
-            benchmark --millions 10 --repetitions 1 --memory 1536 --spill 2048 --full-only \
-              | tee "$RUNNER_TEMP/physical-10m.jsonl"
-            summarize 10m
+          size=${{ matrix.millions }}
+          benchmark --millions "$size" --memory ${{ matrix.memory }} --spill ${{ matrix.spill }} --assess-only \
+            | tee "$RUNNER_TEMP/physical-${size}m-capacity.jsonl"
+          if python -c 'import json, sys; a = json.load(sys.stdin); sys.exit(not (a["memory_budget_ok"] and a["disk_planning_max_rows"] >= a["requested_rows"]))' < "$RUNNER_TEMP/physical-${size}m-capacity.jsonl"; then
+            benchmark --millions "$size" --repetitions ${{ matrix.repetitions }} \
+              --memory ${{ matrix.memory }} --spill ${{ matrix.spill }} ${{ matrix.mode }} \
+              | tee "$RUNNER_TEMP/physical-${size}m.jsonl"
+            python examples/benchmark/large_scale/summarize.py "$RUNNER_TEMP/physical-${size}m.jsonl" \
+              | tee "$RUNNER_TEMP/physical-${size}m-summary.json"
+          elif [[ "$size" == 1 ]]; then
+            echo "Required 1M qualification skipped by the capacity assessment"
+            exit 1
           else
             echo "10M pilot skipped by the capacity assessment"
           fi
@@ -69,5 +75,5 @@ jobs:
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: physical-event-measurements
+          name: physical-${{ matrix.millions }}m-measurements
           path: ${{ runner.temp }}/physical-*.json*

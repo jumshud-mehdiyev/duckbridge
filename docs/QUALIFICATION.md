@@ -32,6 +32,8 @@ The pinned FDW retention parameter is USERSET. An administrator default does not
 
 ## Scale benchmark
 
+The later physical event workload has its own fixture, methodology and measurements. Its results should be compared within that workload. [Physical PostgreSQL event benchmark](../examples/benchmark/large_scale/README.md)
+
 The shared Linux amd64 Cloud host exposed three logical CPUs and an 8 GiB memory cgroup. The workload runs two EXACT Raw extracts, a Silver projection and a Gold dimension join with 29 groups, grouped sums and exact distinct customer counts. All completed trials at each scale returned identical ordered Gold digests. The 1M facts used a 104.3 MiB PostgreSQL heap. The 10M facts used a deterministic server-side view and a physical dimension, so they do not measure 10M-row heap I/O.
 
 Throughput is fact rows divided by elapsed time through native commit. RSS is the ETL parent high-water mark. DuckDB memory is sampled at step and batch boundaries. File sizes are sampled every 100 ms. PostgreSQL block read/hit and temporary bytes are database counter deltas. The instrumented profile records whole-container CPU time, including monitoring. Each trial uses a fresh destination and uncontrolled OS/PG caches. No controlled cold-cache or storage-throughput benchmark was run.
