@@ -8,6 +8,8 @@ on:
       - 'examples/benchmark/large_scale/zero-budget.sh'
       - 'examples/benchmark/large_scale/runner-space.sh'
 
+  workflow_dispatch:
+
 permissions:
   contents: read
 
@@ -16,13 +18,29 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  profiles:
+    runs-on: ubuntu-24.04
+    outputs:
+      selected: ${{ steps.select.outputs.selected }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - id: select
+        run: |
+          evidence=examples/benchmark/large_scale/results/zero-budget/ladder/scale-50.jsonl
+          if [[ "${{ github.event_name }}" == pull_request && -f "$evidence" ]] &&
+            grep -q '"diagnostic": "workspace_spill_exhausted"' "$evidence"; then
+            echo 'selected=["retry"]' >> "$GITHUB_OUTPUT"
+          else
+            echo 'selected=["baseline","tuning","ladder","retry"]' >> "$GITHUB_OUTPUT"
+          fi
   physical:
+    needs: profiles
     runs-on: ubuntu-24.04
     timeout-minutes: 100
     strategy:
       fail-fast: false
       matrix:
-        profile: [baseline, tuning, ladder]
+        profile: ${{ fromJSON(needs.profiles.outputs.selected) }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 set -eo pipefail
-profile=${1:?baseline, ladder, or tuning}
+profile=${1:?baseline, ladder, tuning, or retry}
 scratch="$RUNNER_TEMP/zero-work"
 output="$RUNNER_TEMP/zero-results"
 mkdir -p "$scratch" "$output"
@@ -37,6 +37,16 @@ case "$profile" in
         for budget in 2048 8192; do
             run_case "tuning-$budget" --millions 10 --threads 4 --memory "$budget" \
                 --spill 8192 --engines attach --repetitions 1 --measured-envelope --omit-change-indexes || true
+        done
+        ;;
+    retry)
+        options=(--threads 4 --memory 8192 --spill 22528 --engines attach
+                 --measured-envelope --omit-change-indexes --timeout 2400)
+        run_case scale-50-retry --millions 50 --repetitions 3 "${options[@]}"
+        # Retain the larger capacity decision, even when the budget declines it.
+        for scale in 75 100; do
+            benchmark --millions "$scale" --assess-only "${options[@]}" \
+                | tee "$output/scale-$scale-retry-capacity.jsonl"
         done
         ;;
     ladder)
