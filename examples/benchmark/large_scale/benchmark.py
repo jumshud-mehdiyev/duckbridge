@@ -182,6 +182,7 @@ def worker(path, inject):
     usage = defaultdict(int)
     phase_times = defaultdict(float)
     wal_at_precommit = 0
+    precommit_at = None
 
     def timed(name):
         original = getattr(runner, name)
@@ -207,8 +208,9 @@ def worker(path, inject):
             last_step = time.perf_counter()
 
     def precommit():
-        nonlocal wal_at_precommit
+        nonlocal wal_at_precommit, precommit_at
         wal_at_precommit = file_peaks(path.parent)["wal"]
+        precommit_at = time.perf_counter()
         if inject:
             raise RuntimeError(INJECTED)
 
@@ -239,10 +241,13 @@ def worker(path, inject):
                     raise
                 failed = True
         finished = time.perf_counter()
+    closed = time.perf_counter()
     emit(
         failed=failed,
+        commit_or_abort_seconds=finished - precommit_at if precommit_at is not None else None,
+        writer_close_seconds=closed - finished,
         wal_at_precommit_bytes=wal_at_precommit,
-        seconds=time.perf_counter() - start,
+        seconds=closed - start,
         publish_after_last_quality_seconds=finished - last_step if last_step else None,
         phase_seconds=dict(phase_times),
         datasets=prepared,
@@ -406,6 +411,14 @@ def analytical(path, source, budgets, n, case, repetition, timed_samples, *, com
                 ("postgres", pg, f"WITH enriched AS ({silver}) " + query),
                 ("duckdb", db, f"WITH {raw}, enriched AS ({silver}) " + query),
             ):
+                if (
+                    engine == "postgres"
+                    and not timed_samples
+                    and reference is not None
+                    and name in reference
+                ):
+                    results[engine] = reference[name]
+                    continue
                 timings = []
                 rows = None
                 for _ in range(count):
@@ -416,6 +429,10 @@ def analytical(path, source, budgets, n, case, repetition, timed_samples, *, com
                         raise AssertionError(f"nonrepeatable analytical result: {name}/{engine}")
                     rows = obtained
                 results[engine] = rows
+                if engine == "postgres" and reference is not None:
+                    if name in reference and rows != reference[name]:
+                        raise AssertionError(f"fixture changed during paired run: {name}")
+                    reference[name] = rows
                 if timed_samples:
                     emit(
                         kind="query",
@@ -642,6 +659,9 @@ def execute(pg, args, rows, extension, source):
         disk_free_after_seed_bytes=shutil.disk_usage(args.scratch).free,
         **source_manifest(pg),
     )
+    # Paired mode never mutates the private fixture. Reuse its exact reference
+    # outside the explicitly timed PostgreSQL samples.
+    reference = {} if args.baseline_source else None
     for rep in range(1, args.repetitions + 1):
         implementations = (
             [("baseline_", args.baseline_source), ("optimized_", None)]
@@ -672,6 +692,7 @@ def execute(pg, args, rows, extension, source):
                         if args.baseline_source
                         else engine == args.engines[0],
                         compare_plans=profile,
+                        reference=reference,
                     )
         if args.full_only:
             continue
