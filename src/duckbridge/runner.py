@@ -132,10 +132,22 @@ def preload_native(
         alias = f"native_{uuid4().hex}"
         db.execute(f"ATTACH {literal(str(artifact))} AS {alias} (READ_ONLY)")
         try:
-            db.execute(f"CREATE TEMP TABLE {stage} AS FROM {alias}.main.{quote(key)}")
+            db.execute(f"CREATE TABLE {stage} AS FROM {alias}.main.{quote(key)}")
         finally:
             db.execute(f"DETACH {alias}")
     return counts
+
+
+def require_columns(db: duckdb.DuckDBPyConnection, stage: str, dataset: Dataset) -> None:
+    for column in dataset.columns:
+        if not column.nullable:
+            db.execute(f"ALTER TABLE {stage} ALTER {quote(column.target)} SET NOT NULL")
+
+
+def promote(db: duckdb.DuckDBPyConnection, catalog: str, stage: str, dataset: Dataset) -> None:
+    require_columns(db, stage, dataset)
+    db.execute(f"DROP TABLE IF EXISTS {target_name(catalog, dataset)}")
+    db.execute(f"ALTER TABLE {stage} RENAME TO {quote(dataset.table)}")
 
 
 def native_keys(plan: Plan) -> set[str]:
@@ -187,13 +199,26 @@ def run_locked(
     prepare_attempt(db, plan, run_id)
     dataset_metrics: list[tuple] = []
     rule_metrics: list[tuple] = []
-    stages = {key: f'temp.main."stage_{run_id}_{index}"' for index, key in enumerate(plan.order)}
+    # Full refresh candidates live in their final schema inside the publication
+    # transaction. An interrupted run can leave an attempt but no durable candidates.
+    token = uuid4().hex
+    stages = {}
+    for index, key in enumerate(plan.order):
+        dataset = plan.datasets[key]
+        schema = (
+            "temp.main"
+            if dataset.extract is not None and dataset.extract.changes is not None
+            else f"{catalog}.{quote(dataset.layer)}"
+        )
+        stages[key] = f"{schema}.{quote(f'_duckbridge_stage_{token}_{index}')}"
     native_counts = {}
     native_duration = {}
     current = None
     phase = "staging"
     transaction_started = False
     try:
+        db.begin()
+        transaction_started = True
         for current in plan.order:
             if current in native:
                 if progress is not None:
@@ -204,8 +229,6 @@ def run_locked(
                 native_duration[current] = time.monotonic() - native_started
         if native:
             seal(db)
-        db.begin()
-        transaction_started = True
         for current in plan.order:
             if progress is not None:
                 progress("step_started", current, {"phase": "dataset"})
@@ -219,7 +242,8 @@ def run_locked(
             else:
                 fields = ", ".join(f"{quote(c.target)} {c.type}" for c in dataset.columns)
                 phase = "staging"
-                db.execute(f"CREATE TEMP TABLE {stage} ({fields})")
+                kind = "TEMP TABLE" if changes else "TABLE"
+                db.execute(f"CREATE {kind} {stage} ({fields})")
                 if dataset.extract:
                     phase = "extraction"
                     if changes:
@@ -315,13 +339,7 @@ def run_locked(
         for key in plan.order:
             dataset = plan.datasets[key]
             if dataset.extract is None or dataset.extract.changes is None:
-                target = target_name(catalog, dataset)
-                db.execute(f"CREATE OR REPLACE TABLE {target} AS SELECT * FROM {stages[key]}")
-                for column in dataset.columns:
-                    if not column.nullable:
-                        db.execute(
-                            f"ALTER TABLE {target} ALTER {quote(column.target)} SET NOT NULL"
-                        )
+                promote(db, catalog, stages[key], dataset)
                 if dataset.layer == "raw":
                     db.execute(
                         f"""

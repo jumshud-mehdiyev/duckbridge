@@ -144,6 +144,38 @@ def test_precommit_failure_rolls_back_changed_data_and_success_marker(example: P
     assert snapshot(example)[0]["gold.customer_sales"] != before[0]["gold.customer_sales"]
 
 
+def test_refresh_promotion_preserves_view_and_staging_is_transactional(example: Path) -> None:
+    plan = load_config(example)
+    first = run(plan)
+    with duckdb.connect(str(plan.path)) as db:
+        db.execute("CREATE VIEW gold.sales_view AS SELECT * FROM gold.customer_sales")
+        expected = db.execute("FROM gold.sales_view ORDER BY ALL").fetchall()
+
+    def interrupt() -> None:
+        raise RuntimeError("interrupted publication")
+
+    with pytest.raises(RunError, match="pre_commit_failed"):
+        run(plan, before_commit=interrupt)
+    with duckdb.connect(str(plan.path), read_only=True) as db:
+        assert db.execute("FROM gold.sales_view ORDER BY ALL").fetchall() == expected
+        assert db.execute("SELECT run_id FROM ops.publication_receipts").fetchall() == [(first,)]
+        assert not any(
+            name.startswith("_duckbridge_stage_")
+            for (name,) in db.execute("SELECT table_name FROM duckdb_tables()").fetchall()
+        )
+
+    second = run(plan)
+    with duckdb.connect(str(plan.path), read_only=True) as db:
+        assert db.execute("FROM gold.sales_view ORDER BY ALL").fetchall() == expected
+        assert {
+            row[0] for row in db.execute("SELECT run_id FROM ops.publication_receipts").fetchall()
+        } == {first, second}
+        assert not any(
+            name.startswith("_duckbridge_stage_")
+            for (name,) in db.execute("SELECT table_name FROM duckdb_tables()").fetchall()
+        )
+
+
 @contextmanager
 def process_holding(script: str, config: Path) -> Iterator[subprocess.Popen]:
     with subprocess.Popen(
