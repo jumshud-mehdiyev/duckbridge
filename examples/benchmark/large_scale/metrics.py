@@ -64,7 +64,7 @@ def counter(path):
     return int(value) if value and value.isdecimal() else None
 
 
-def assess(path, rows, spill, memory, timeout, *, measured_envelope=False):
+def assess(path, rows, spill, memory, timeout, *, measured_envelope=False, lean_heap=False):
     disk = shutil.disk_usage(path)
     physical = os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
     limits = [int(value) for value in inherited_limits("memory.max") if value.isdecimal()]
@@ -80,6 +80,10 @@ def assess(path, rows, spill, memory, timeout, *, measured_envelope=False):
         quotas, key=lambda quota: int(quota.split()[0]) / int(quota.split()[1]), default=None
     )
     rate = FULL_REFRESH_BYTES_PER_ROW if measured_envelope else BYTES_PER_ROW
+    if measured_envelope and lean_heap:
+        # The lean physical heap and primary index used 297 B/fact at
+        # 10M, 20M, 30M and 50M. Round up by more than one third.
+        rate = {**rate, "postgres_heap_indexes": 400}
     fixed = (spill + 512) * MIB + (3 * GIB if measured_envelope else 0)
     per_row = sum(rate.values())
     return {
@@ -96,7 +100,13 @@ def assess(path, rows, spill, memory, timeout, *, measured_envelope=False):
         "configured_duckdb_memory_mib": memory,
         "configured_spill_mib": spill,
         "per_trial_timeout_seconds": timeout,
-        "storage_envelope": "physical-full-refresh-10m" if measured_envelope else "legacy",
+        "storage_envelope": (
+            "physical-full-refresh-lean"
+            if measured_envelope and lean_heap
+            else "physical-full-refresh-10m"
+            if measured_envelope
+            else "legacy"
+        ),
         "storage_estimate_bytes": {key: value * rows for key, value in rate.items()},
         "fixed_spill_and_fixture_allowance_bytes": fixed,
         "disk_planning_max_rows": max(0, (disk.free - RESERVE - fixed) // per_row),

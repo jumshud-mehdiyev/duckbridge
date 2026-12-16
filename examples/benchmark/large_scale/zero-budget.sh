@@ -40,12 +40,20 @@ case "$profile" in
         done
         ;;
     retry)
-        options=(--threads 4 --memory 8192 --spill 22528 --engines attach
+        options=(--threads 4 --memory 8192 --engines attach
                  --measured-envelope --omit-change-indexes --timeout 2400)
-        run_case scale-50-retry --millions 50 --repetitions 3 --query-repetitions 1 "${options[@]}"
+        spill=22528
+        if run_case scale-50-retry --millions 50 --repetitions 3 --query-repetitions 1 --spill "$spill" "${options[@]}"; then
+            :
+        else
+            status=$?
+            [[ "$status" == 42 ]] || exit "$status"
+            spill=20480
+            run_case scale-50-retry-20g --millions 50 --repetitions 3 --query-repetitions 1 --spill "$spill" "${options[@]}"
+        fi
         # Retain the larger capacity decision, even when the budget declines it.
         for scale in 75 100; do
-            benchmark --millions "$scale" --assess-only "${options[@]}" \
+            benchmark --millions "$scale" --assess-only --spill "$spill" "${options[@]}" \
                 | tee "$output/scale-$scale-retry-capacity.jsonl"
         done
         ;;

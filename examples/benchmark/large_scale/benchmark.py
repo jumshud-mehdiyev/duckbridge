@@ -652,6 +652,7 @@ def main():
         args.memory,
         args.timeout,
         measured_envelope=args.measured_envelope,
+        lean_heap=args.omit_change_indexes,
     )
     emit(kind="environment", requested_rows=rows, duckdb=duckdb.__version__, **capacity)
     if args.assess_only:
