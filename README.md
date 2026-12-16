@@ -3,7 +3,7 @@
 [![CI](https://github.com/jumshud-mehdiyev/duckbridge/actions/workflows/verify.yml/badge.svg?branch=main)](https://github.com/jumshud-mehdiyev/duckbridge/actions/workflows/verify.yml)
 [![Apache-2.0 license](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
 [![Python 3.12](https://img.shields.io/badge/python-3.12-blue)](docs/INSTALL.md)
-[![v0.1.0 source prerelease](https://img.shields.io/badge/release-v0.1.0%20prerelease-orange)](https://github.com/jumshud-mehdiyev/duckbridge/releases/tag/v0.1.0)
+[![v0.1.1 source prerelease](https://img.shields.io/badge/release-v0.1.1%20prerelease-orange)](https://github.com/jumshud-mehdiyev/duckbridge/releases)
 
 DuckBridge is a Python CLI for teams that need recurring analytics from PostgreSQL without running a separate warehouse for every workload. It extracts selected operational data into one native DuckDB file, applies versioned SQL and quality checks, and publishes a consistent set of analytical tables. Analysts can use the last successful publication when a batch fails.
 
@@ -44,14 +44,14 @@ flowchart LR
 
 ## Synthetic quickstart
 
-Use a clean checkout, Bash, Python 3.12, and Docker with Compose v2. Docker is used for the synthetic source. Run these commands from the checkout root. The distribution is named `duckbridge-etl`. The Python import is `duckbridge`, and the CLI commands are `duckbridge` and `duckbridge-worker`. Install the local wheel while public publication is pending.
+Use a clean checkout, Bash, Python 3.12, and Docker with Compose v2. Docker is used for the synthetic source. Run these commands from the checkout root. The distribution is named `duckbridge-etl`. The Python import is `duckbridge`, and the CLI commands are `duckbridge` and `duckbridge-worker`. Build and install the wheel from the source checkout.
 
 ```bash
 python3.12 -m venv .venv
 source .venv/bin/activate
 python -m pip install build==1.3.0
 python -m build --wheel
-python -m pip install ./dist/duckbridge_etl-0.1.0-py3-none-any.whl
+python -m pip install ./dist/duckbridge_etl-0.1.1-py3-none-any.whl
 python -m pip check
 
 source examples/synthetic/local-env.sh
@@ -92,4 +92,4 @@ Elapsed time includes extraction, validation, transformation and commit. Two run
 
 ## Release status
 
-The available release is the **v0.1.0 source prerelease**. Main contains additional correctness and reliability improvements listed in the [changelog](CHANGELOG.md). Install from the source checkout using the quickstart. Signed native extraction and enforced FDW lock release for arbitrary readers remain production gates. [Release status](docs/RELEASE_CANDIDATE.md) · [Contributing](CONTRIBUTING.md) · [Security reporting](SECURITY.md)
+DuckBridge **v0.1.1** is a source prerelease. See the [changelog](CHANGELOG.md) for the reliability and documentation improvements. Install from the source checkout using the quickstart. Signed native extraction and enforced FDW lock release for arbitrary readers remain production gates. [Release status](docs/RELEASE_CANDIDATE.md) · [Contributing](CONTRIBUTING.md) · [Security reporting](SECURITY.md)

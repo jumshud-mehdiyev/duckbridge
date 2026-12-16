@@ -1,6 +1,6 @@
 # Dependency inventory
 
-The [CycloneDX 1.6 runtime SBOM](sbom/python-runtime.cdx.json) describes one clean Python 3.12 Linux amd64 installation of the local DuckBridge 0.1.0 wheel. It records resolved Python distributions, including the binary psycopg dependency. It is a snapshot of the tested environment. A later resolver may choose different transitive versions.
+The [CycloneDX 1.6 runtime SBOM](sbom/python-runtime.cdx.json) describes one clean Python 3.12 Linux amd64 installation of the local DuckBridge 0.1.1 wheel. It records resolved Python distributions, including the binary psycopg dependency. It is a snapshot of the tested environment. A later resolver may choose different transitive versions.
 
 | Scope | Inventory and provenance |
 | --- | --- |
@@ -13,7 +13,7 @@ Generate from a fresh runtime environment after building the local wheel. The ge
 
 ```bash
 uv venv --python 3.12 .venv-sbom
-uv pip install --python .venv-sbom/bin/python ./dist/duckbridge_etl-0.1.0-py3-none-any.whl
+uv pip install --python .venv-sbom/bin/python ./dist/duckbridge_etl-0.1.1-py3-none-any.whl
 uvx --from cyclonedx-bom==9.0.2 cyclonedx-py environment .venv-sbom/bin/python \
   --pyproject pyproject.toml --output-reproducible --output-file /tmp/python-runtime.cdx.json
 ```
