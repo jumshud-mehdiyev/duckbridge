@@ -19,6 +19,17 @@ BYTES_PER_ROW = {
 }
 
 
+# Full-refresh measurements at 10M showed about 360 B/row for source
+# relations, 205 for the target, and 103 for native scratch. Leave headroom
+# for wider pages and transient growth. Spill is reserved separately.
+FULL_REFRESH_BYTES_PER_ROW = {
+    **BYTES_PER_ROW,
+    "postgres_heap_indexes": 500,
+    "postgres_wal": 150,
+    "duckdb_staging_and_native_scratch": 250,
+}
+
+
 def read(path):
     try:
         return path.read_text().strip()
@@ -53,7 +64,7 @@ def counter(path):
     return int(value) if value and value.isdecimal() else None
 
 
-def assess(path, rows, spill, memory, timeout):
+def assess(path, rows, spill, memory, timeout, *, measured_envelope=False, lean_heap=False):
     disk = shutil.disk_usage(path)
     physical = os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
     limits = [int(value) for value in inherited_limits("memory.max") if value.isdecimal()]
@@ -68,8 +79,13 @@ def assess(path, rows, spill, memory, timeout):
     cpu_max = min(
         quotas, key=lambda quota: int(quota.split()[0]) / int(quota.split()[1]), default=None
     )
-    fixed = (spill + 512) * MIB
-    per_row = sum(BYTES_PER_ROW.values())
+    rate = FULL_REFRESH_BYTES_PER_ROW if measured_envelope else BYTES_PER_ROW
+    if measured_envelope and lean_heap:
+        # The lean physical heap and primary index used 297 B/fact at
+        # 10M, 20M, 30M and 50M. Round up by more than one third.
+        rate = {**rate, "postgres_heap_indexes": 400}
+    fixed = (spill + 512) * MIB + (3 * GIB if measured_envelope else 0)
+    per_row = sum(rate.values())
     return {
         "logical_cpus": os.cpu_count(),
         "affinity_cpus": len(os.sched_getaffinity(0)),
@@ -84,7 +100,14 @@ def assess(path, rows, spill, memory, timeout):
         "configured_duckdb_memory_mib": memory,
         "configured_spill_mib": spill,
         "per_trial_timeout_seconds": timeout,
-        "storage_estimate_bytes": {key: value * rows for key, value in BYTES_PER_ROW.items()},
+        "storage_envelope": (
+            "physical-full-refresh-lean"
+            if measured_envelope and lean_heap
+            else "physical-full-refresh-10m"
+            if measured_envelope
+            else "legacy"
+        ),
+        "storage_estimate_bytes": {key: value * rows for key, value in rate.items()},
         "fixed_spill_and_fixture_allowance_bytes": fixed,
         "disk_planning_max_rows": max(0, (disk.free - RESERVE - fixed) // per_row),
         "memory_budget_ok": memory_available >= (memory + 2048) * MIB,
