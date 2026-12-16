@@ -465,7 +465,9 @@ def profile_query(pg, db, raw, silver, name, query, results):
         start = time.perf_counter()
         result = pg.execute(postgres_sql).fetchall()
         elapsed = time.perf_counter() - start
-        parallel = pg.execute("EXPLAIN (FORMAT JSON) " + postgres_sql).fetchone()[0]
+        parallel = pg.execute(
+            "EXPLAIN (ANALYZE, BUFFERS, TIMING OFF, FORMAT JSON) " + postgres_sql
+        ).fetchone()[0]
     finally:
         pg.execute("SET max_parallel_workers_per_gather = 0")
         pg.execute("SET work_mem = '32MB'")

@@ -131,10 +131,10 @@ def preload_native(
         )
         alias = f"native_{uuid4().hex}"
         db.execute(f"ATTACH {literal(str(artifact))} AS {alias} (READ_ONLY)")
-        try:
-            db.execute(f"CREATE TABLE {stage} AS FROM {alias}.main.{quote(key)}")
-        finally:
-            db.execute(f"DETACH {alias}")
+        db.execute(f"CREATE TABLE {stage} AS FROM {alias}.main.{quote(key)}")
+        # On an import error, rollback also removes the attachment. Executing a
+        # DETACH in an aborted transaction would hide the import diagnostic.
+        db.execute(f"DETACH {alias}")
     return counts
 
 
