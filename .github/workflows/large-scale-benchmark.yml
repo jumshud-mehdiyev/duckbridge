@@ -5,6 +5,7 @@ on:
     branches: [main]
     paths:
       - 'examples/benchmark/large_scale/**'
+      - '!examples/benchmark/large_scale/results/**'
       - '.github/workflows/large-scale-benchmark.yml'
   workflow_dispatch:
 
@@ -12,7 +13,7 @@ permissions:
   contents: read
 
 jobs:
-  physical-1m:
+  physical-event-profile:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -29,7 +30,7 @@ jobs:
         run: bash scripts/build-postgres-extension.sh "$RUNNER_TEMP/scanner"
       - name: Build pinned local Gold serving adapter
         run: bash scripts/build-serving-fdw.sh "$RUNNER_TEMP/benchmark-fdw"
-      - name: Run three repetitions against 1M physical rows
+      - name: Qualify 1M rows and assess the 10M pilot
         env:
           COMPOSE_PROJECT_NAME: duckbridge-benchmark
         run: |
@@ -43,12 +44,30 @@ jobs:
           mkdir "$RUNNER_TEMP/benchmark-work"
           source scripts/start-serving-fixture.sh
           start_serving_fixture "$RUNNER_TEMP/benchmark-fdw" "$RUNNER_TEMP/benchmark-work" duckbridge-benchmark-gold
-          python examples/benchmark/large_scale/benchmark.py --millions 1 --repetitions 3             --scratch "$RUNNER_TEMP/benchmark-work" --fdw-mount /workspace_ro \
-            --postgres-container "$(docker compose ps -q postgres)"             --extension "$RUNNER_TEMP/scanner/build/extension/postgres_scanner/postgres_scanner.duckdb_extension"             | tee "$RUNNER_TEMP/physical-1m.jsonl"
-          python examples/benchmark/large_scale/summarize.py "$RUNNER_TEMP/physical-1m.jsonl"             | tee "$RUNNER_TEMP/physical-1m-summary.json"
+          benchmark() {
+            python examples/benchmark/large_scale/benchmark.py \
+              --scratch "$RUNNER_TEMP/benchmark-work" --fdw-mount /workspace_ro \
+              --postgres-container "$(docker compose ps -q postgres)" \
+              --extension "$RUNNER_TEMP/scanner/build/extension/postgres_scanner/postgres_scanner.duckdb_extension" "$@"
+          }
+          summarize() {
+            python examples/benchmark/large_scale/summarize.py "$RUNNER_TEMP/physical-$1.jsonl" \
+              | tee "$RUNNER_TEMP/physical-$1-summary.json"
+          }
+          benchmark --millions 1 --repetitions 3 | tee "$RUNNER_TEMP/physical-1m.jsonl"
+          summarize 1m
+          benchmark --millions 10 --memory 1536 --spill 2048 --assess-only \
+            | tee "$RUNNER_TEMP/physical-10m-capacity.jsonl"
+          if python -c 'import json, sys; a = json.load(sys.stdin); sys.exit(not (a["memory_budget_ok"] and a["disk_planning_max_rows"] >= 10_000_000))' < "$RUNNER_TEMP/physical-10m-capacity.jsonl"; then
+            benchmark --millions 10 --repetitions 1 --memory 1536 --spill 2048 --full-only \
+              | tee "$RUNNER_TEMP/physical-10m.jsonl"
+            summarize 10m
+          else
+            echo "10M pilot skipped by the capacity assessment"
+          fi
       - name: Retain raw measurements and failures
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: physical-1m
-          path: ${{ runner.temp }}/physical-1m*.json*
+          name: physical-event-measurements
+          path: ${{ runner.temp }}/physical-*.json*

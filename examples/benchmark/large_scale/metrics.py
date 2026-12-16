@@ -4,7 +4,7 @@ import os
 import shutil
 from pathlib import Path
 
-CGROUP = Path("/sys/fs/cgroup")
+CGROUP_ROOT = Path("/sys/fs/cgroup")
 GIB = 1024**3
 MIB = 1024**2
 RESERVE = 2 * GIB
@@ -23,6 +23,28 @@ def read(path):
         return None
 
 
+def active_cgroup():
+    for line in (read(Path("/proc/self/cgroup")) or "").splitlines():
+        hierarchy, controllers, group = line.split(":", 2)
+        if hierarchy == "0" and not controllers:
+            path = CGROUP_ROOT / group.lstrip("/")
+            if path.is_dir():
+                return path
+    return CGROUP_ROOT
+
+
+CGROUP = active_cgroup()
+
+
+def inherited_limits(filename):
+    return [
+        value
+        for directory in (CGROUP, *CGROUP.parents)
+        if directory.is_relative_to(CGROUP_ROOT)
+        if (value := read(directory / filename)) is not None
+    ]
+
+
 def counter(path):
     value = read(path)
     return int(value) if value and value.isdecimal() else None
@@ -31,15 +53,25 @@ def counter(path):
 def assess(path, rows, spill, memory, timeout):
     disk = shutil.disk_usage(path)
     physical = os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
-    limit = counter(CGROUP / "memory.max")
+    limits = [int(value) for value in inherited_limits("memory.max") if value.isdecimal()]
+    limit = min(limits, default=None)
     current = counter(CGROUP / "memory.current")
-    memory_available = (limit - current) if limit is not None and current is not None else physical
+    meminfo = dict(line.split(":", 1) for line in Path("/proc/meminfo").read_text().splitlines())
+    available = int(meminfo["MemAvailable"].split()[0]) * 1024
+    memory_available = (
+        min(available, limit - current) if limit is not None and current is not None else available
+    )
+    quotas = [quota for quota in inherited_limits("cpu.max") if not quota.startswith("max ")]
+    cpu_max = min(
+        quotas, key=lambda quota: int(quota.split()[0]) / int(quota.split()[1]), default=None
+    )
     fixed = (spill + 512) * MIB
     per_row = sum(BYTES_PER_ROW.values())
     return {
         "logical_cpus": os.cpu_count(),
         "affinity_cpus": len(os.sched_getaffinity(0)),
-        "cgroup_cpu_max": read(CGROUP / "cpu.max"),
+        "cgroup_cpu_max": cpu_max,
+        "cgroup_scope": "root" if CGROUP == CGROUP_ROOT else "current v2 group",
         "physical_memory_bytes": physical,
         "cgroup_memory_limit_bytes": limit,
         "cgroup_memory_current_bytes": current,

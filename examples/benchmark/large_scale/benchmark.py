@@ -364,7 +364,7 @@ def analytical(path, source, budgets, n, case, repetition, timed_samples):
                         min_s=min(timings),
                         median_s=median(timings),
                         max_s=max(timings),
-                        cache="uncontrolled",
+                        cache="first uncontrolled, subsequent same-session repeats",
                         result_rows=len(rows),
                         result_sha256=digest(rows),
                     )
@@ -396,7 +396,7 @@ def fdw_query(path, expected, budgets, repetition):
     params = conninfo_to_dict(dsn)
     if params.get("host") != "127.0.0.1" or params.keys() & {"hostaddr", "service"}:
         raise ValueError("FDW must use the separate loopback synthetic fixture")
-    with psycopg.connect(dsn) as pg:
+    with psycopg.connect(make_conninfo(dsn, hostaddr="127.0.0.1")) as pg:
         pg.execute("CREATE EXTENSION IF NOT EXISTS duckdb_fdw VERSION '2.0.2'")
         if pg.execute("""
             SELECT extversion, duckdb_fdw_runtime_fingerprint()->>'duckdb_version'
@@ -476,6 +476,7 @@ def report_trial(pg, path, args, case, repetition, *, inject=False):
         rows = result["datasets"]["events"]["streamed_count"]
         emit(
             kind="etl",
+            cache="uncontrolled; fresh or change-bootstrap target",
             case=case,
             repetition=repetition,
             expected_failure=inject,
@@ -596,6 +597,8 @@ def main():
         or params.keys() & {"hostaddr", "service"}
     ):
         parser.error("requires an isolated Compose fixture and its read-only synthetic login")
+    source = make_conninfo(source, hostaddr="127.0.0.1")
+    os.environ[SOURCE] = source
     if any(engine != "psycopg" for engine in args.engines) and args.extension is None:
         parser.error("native engines require a pinned local qualification extension")
     extension = args.extension.resolve(strict=True) if args.extension else None
@@ -607,6 +610,9 @@ def main():
         pg.execute(sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(SCHEMA)))
         try:
             execute(pg, args, rows, extension, source)
+        except Exception as exc:
+            emit(kind="failure", case="run", error_class=type(exc).__name__)
+            raise
         finally:
             pg.execute(sql.SQL("DROP SCHEMA {} CASCADE").format(sql.Identifier(SCHEMA)))
 
