@@ -1,5 +1,7 @@
 # Requirements
 
+This is the design and acceptance backlog. Items in the acceptance column include future qualification work. See the [implementation status](RELEASE_CANDIDATE.md) and [test evidence](TESTING_STRATEGY.md).
+
 | ID | Requirement | Acceptance evidence |
 | --- | --- | --- |
 | R1 | Python 3.12, PostgreSQL 15+, pinned DuckDB. Versioned metadata describes many named PostgreSQL connections, schemas and tables. | Load two source databases with repeated table names in distinct schemas and verify separate identities. |
