@@ -33,6 +33,7 @@ jobs:
         env:
           COMPOSE_PROJECT_NAME: duckbridge-benchmark
         run: |
+          set -o pipefail
           export DUCKBRIDGE_ADMIN_PASSWORD=$(python -c 'import secrets; print(secrets.token_hex(24))')
           export DUCKBRIDGE_READER_PASSWORD=$(python -c 'import secrets; print(secrets.token_hex(24))')
           echo "::add-mask::$DUCKBRIDGE_ADMIN_PASSWORD"
