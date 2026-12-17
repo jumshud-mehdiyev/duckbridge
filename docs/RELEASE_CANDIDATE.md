@@ -9,7 +9,7 @@ DuckBridge v0.2.0 is a source prerelease. Build the wheel from a reviewed source
 | Production gate | Compatible signed scanner deployment, enforceable FDW lock release for arbitrary analyst sessions, representative capacity and recovery. |
 | Out of scope | CDC, automatic incremental hard-delete propagation, distributed commit, Quack, Parquet and persistent PostgreSQL Gold copies. |
 
-The 10M trial used a generated PostgreSQL view. The 50M profile, controlled cold caches, physical ENOSPC, network filesystems, HA and managed deployments remain unqualified. See the [qualification report](QUALIFICATION.md), [licensing review](LICENSING.md) and [production adoption guide](../PRODUCTION_ADOPTION.md).
+Controlled cold caches, physical ENOSPC, network filesystems, HA and managed deployments remain unqualified. See the [qualification report](QUALIFICATION.md), [licensing review](LICENSING.md) and [production adoption guide](../PRODUCTION_ADOPTION.md).
 
 For the v0.2.0 announcement, link the source prerelease and synthetic quickstart once the release is available. Keep deployment claims within the tested profile.
 
