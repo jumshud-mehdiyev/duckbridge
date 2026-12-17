@@ -138,7 +138,9 @@ def materialize(
     projection = ", ".join(quote(column.source) for column in dataset.columns)
     if remote_sql is None:
         relation = f"source.{quote(spec.schema_name)}.{quote(spec.table)}"
-        count_query = f"SELECT count(*) FROM {relation}"
+        remote_relation = f"{quote(spec.schema_name)}.{quote(spec.table)}"
+        remote_count = f"SELECT count(*) FROM {remote_relation}"
+        count_query = f"SELECT * FROM postgres_query('source', {literal(remote_count)})"
     else:
         remote_relation = f"(\n{remote_sql}\n) AS duckbridge_input"
         explicit = f"SELECT {projection} FROM {remote_relation}"

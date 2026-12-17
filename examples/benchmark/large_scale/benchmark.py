@@ -13,7 +13,7 @@ import subprocess
 import sys
 import time
 from collections import defaultdict
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from datetime import timedelta
 from pathlib import Path
 from statistics import median
@@ -181,6 +181,8 @@ def worker(path, inject):
     prepared = {}
     usage = defaultdict(int)
     phase_times = defaultdict(float)
+    wal_at_precommit = 0
+    precommit_at = None
 
     def timed(name):
         original = getattr(runner, name)
@@ -206,6 +208,9 @@ def worker(path, inject):
             last_step = time.perf_counter()
 
     def precommit():
+        nonlocal wal_at_precommit, precommit_at
+        wal_at_precommit = file_peaks(path.parent)["wal"]
+        precommit_at = time.perf_counter()
         if inject:
             raise RuntimeError(INJECTED)
 
@@ -213,13 +218,19 @@ def worker(path, inject):
     start = time.perf_counter()
     with writer(plan, native_import=bool(runner.native_keys(plan))) as db:
         initialize(db)
-        with (
-            timed("extract"),
-            timed("extract_native"),
-            timed("apply_changes"),
-            timed("transform"),
-            timed("violations"),
-        ):
+        with ExitStack() as stack:
+            for name in (
+                "extract",
+                "extract_native",
+                "preload_native",
+                "apply_changes",
+                "transform",
+                "violations",
+                "require_columns",
+                "promote",
+            ):
+                if hasattr(runner, name):
+                    stack.enter_context(timed(name))
             try:
                 runner.run_locked(db, plan, uuid4().hex, progress=progress, before_commit=precommit)
                 if inject:
@@ -230,9 +241,13 @@ def worker(path, inject):
                     raise
                 failed = True
         finished = time.perf_counter()
+    closed = time.perf_counter()
     emit(
         failed=failed,
-        seconds=time.perf_counter() - start,
+        commit_or_abort_seconds=finished - precommit_at if precommit_at is not None else None,
+        writer_close_seconds=closed - finished,
+        wal_at_precommit_bytes=wal_at_precommit,
+        seconds=closed - start,
         publish_after_last_quality_seconds=finished - last_step if last_step else None,
         phase_seconds=dict(phase_times),
         datasets=prepared,
@@ -253,7 +268,7 @@ def container_cpu(container):
     return int(dict(map(str.split, result.splitlines()))["usage_usec"])
 
 
-def trial(pg, path, timeout, container, inject=False):
+def trial(pg, path, timeout, container, inject=False, implementation=None):
     root = path.parent
     log = root / "worker.log"
     counters, _ = postgres_sample(pg)
@@ -264,10 +279,15 @@ def trial(pg, path, timeout, container, inject=False):
     memory = counter(CGROUP / "memory.current")
     start = time.monotonic()
     free_min = shutil.disk_usage(root).free
+    env = {**os.environ, "TMPDIR": str(root)}
+    if implementation is not None:
+        env["PYTHONPATH"] = os.pathsep.join(
+            filter(None, [str(implementation), env.get("PYTHONPATH")])
+        )
     with log.open("w") as out:
         job = subprocess.Popen(
             [sys.executable, __file__, "--worker", str(path), *(["--inject"] if inject else [])],
-            env={**os.environ, "TMPDIR": str(root)},
+            env=env,
             stdout=out,
             stderr=subprocess.DEVNULL,
             start_new_session=True,
@@ -359,7 +379,18 @@ def publication(path, budgets):
         }
 
 
-def analytical(path, source, budgets, n, case, repetition, timed_samples):
+def analytical(
+    path,
+    source,
+    budgets,
+    n,
+    case,
+    repetition,
+    timed_samples,
+    *,
+    compare_plans=False,
+    reference=None,
+):
     with psycopg.connect(source, autocommit=True) as pg, native_db(path, budgets) as db:
         pg.execute("SET default_transaction_read_only=on")
         pg.execute("SET TIME ZONE 'UTC'")
@@ -391,6 +422,14 @@ def analytical(path, source, budgets, n, case, repetition, timed_samples):
                 ("postgres", pg, f"WITH enriched AS ({silver}) " + query),
                 ("duckdb", db, f"WITH {raw}, enriched AS ({silver}) " + query),
             ):
+                if (
+                    engine == "postgres"
+                    and not timed_samples
+                    and reference is not None
+                    and name in reference
+                ):
+                    results[engine] = reference[name]
+                    continue
                 timings = []
                 rows = None
                 for _ in range(count):
@@ -401,6 +440,10 @@ def analytical(path, source, budgets, n, case, repetition, timed_samples):
                         raise AssertionError(f"nonrepeatable analytical result: {name}/{engine}")
                     rows = obtained
                 results[engine] = rows
+                if engine == "postgres" and reference is not None:
+                    if name in reference and rows != reference[name]:
+                        raise AssertionError(f"fixture changed during paired run: {name}")
+                    reference[name] = rows
                 if timed_samples:
                     emit(
                         kind="query",
@@ -418,6 +461,8 @@ def analytical(path, source, budgets, n, case, repetition, timed_samples):
                     )
             if results["postgres"] != results["duckdb"]:
                 raise AssertionError(f"PostgreSQL/DuckDB mismatch: {name}")
+            if compare_plans:
+                profile_query(pg, db, raw, silver, name, query, results)
             if name == "count" and results["postgres"] != [(n,)]:
                 raise AssertionError("physical source row count mismatch")
             if name == "joined_daily":
@@ -435,8 +480,82 @@ def analytical(path, source, budgets, n, case, repetition, timed_samples):
                     gold_sha256=digest(gold),
                     precomputed_gold_seconds=seconds,
                 )
-                if timed_samples and budgets.fdw_mount is not None:
+                if (timed_samples or budgets.baseline_source) and budgets.fdw_mount is not None:
                     fdw_query(path, gold, budgets, repetition)
+
+
+def profile_query(pg, db, raw, silver, name, query, results):
+    postgres_sql = f"WITH enriched AS ({silver}) " + query
+    constrained = pg.execute("EXPLAIN (FORMAT JSON) " + postgres_sql).fetchone()[0]
+    try:
+        pg.execute("SET max_parallel_workers_per_gather = 3")
+        pg.execute("SET work_mem = '64MB'")
+        start = time.perf_counter()
+        result = pg.execute(postgres_sql).fetchall()
+        elapsed = time.perf_counter() - start
+        parallel = pg.execute(
+            "EXPLAIN (ANALYZE, BUFFERS, TIMING OFF, FORMAT JSON) " + postgres_sql
+        ).fetchone()[0]
+    finally:
+        pg.execute("SET max_parallel_workers_per_gather = 0")
+        pg.execute("SET work_mem = '32MB'")
+    if result != results["postgres"]:
+        raise AssertionError(f"parallel PostgreSQL result mismatch: {name}")
+    emit(
+        kind="postgres_parallel",
+        query=name,
+        seconds=elapsed,
+        max_parallel_workers_per_gather=3,
+        work_mem_mib=64,
+        constrained_plan=constrained,
+        parallel_plan=parallel,
+        result_sha256=digest(result),
+    )
+    if name != "joined_daily":
+        return
+
+    # Group each exact business key once, including a possible NULL key. The
+    # second pass counts non-NULL keys and preserves SQL SUM null semantics.
+    rewrite = (
+        f"""
+        WITH {raw}, enriched AS ({silver}),
+        per_business AS (
+            SELECT event_day, segment, channel, status, business_key,
+                   count(*) AS events, sum(amount) AS amount, sum(length(payload)) AS payload_chars
+            FROM enriched GROUP BY event_day, segment, channel, status, business_key
+        )
+        SELECT event_day, segment, channel, status, CAST(sum(events) AS BIGINT) AS events,
+               count(business_key) AS businesses, sum(amount) AS amount,
+               CAST(sum(payload_chars) AS BIGINT) AS payload_chars
+        FROM per_business GROUP BY event_day, segment, channel, status
+    """
+        + ORDER
+    )
+    reference = f"WITH {raw}, enriched AS ({silver}) " + query
+    original_plan = db.execute("EXPLAIN (FORMAT JSON) " + reference).fetchall()
+    rewrite_plan = db.execute("EXPLAIN (FORMAT JSON) " + rewrite).fetchall()
+    started = time.perf_counter()
+    try:
+        rewritten = db.execute(rewrite).fetchall()
+    except duckdb.OutOfMemoryException:
+        emit(
+            kind="preaggregation_failed",
+            seconds=time.perf_counter() - started,
+            diagnostic="duckdb_memory_or_spill_limit",
+            original_plan=original_plan,
+            rewrite_plan=rewrite_plan,
+        )
+        return
+    elapsed = time.perf_counter() - started
+    if rewritten != results["duckdb"]:
+        raise AssertionError("exact preaggregation result mismatch")
+    emit(
+        kind="preaggregation",
+        seconds=elapsed,
+        result_sha256=digest(rewritten),
+        original_plan=original_plan,
+        rewrite_plan=rewrite_plan,
+    )
 
 
 def fdw_query(path, expected, budgets, repetition):
@@ -518,9 +637,9 @@ def restore(pg, n, impacted, recent):
     pg.execute("VACUUM (ANALYZE) events")
 
 
-def report_trial(pg, path, args, case, repetition, *, inject=False):
+def report_trial(pg, path, args, case, repetition, *, inject=False, implementation=None):
     try:
-        result = trial(pg, path, args.timeout, args.postgres_container, inject)
+        result = trial(pg, path, args.timeout, args.postgres_container, inject, implementation)
         rows = result["datasets"]["events"]["streamed_count"]
         emit(
             kind="etl",
@@ -551,21 +670,41 @@ def execute(pg, args, rows, extension, source):
         disk_free_after_seed_bytes=shutil.disk_usage(args.scratch).free,
         **source_manifest(pg),
     )
+    # Paired mode never mutates the private fixture. Reuse its exact reference
+    # outside the explicitly timed PostgreSQL samples.
+    reference = {} if args.baseline_source else None
     for rep in range(1, args.repetitions + 1):
+        implementations = (
+            [("baseline_", args.baseline_source), ("optimized_", None)]
+            if args.baseline_source
+            else [("", None)]
+        )
+        if rep % 2 == 0:
+            implementations.reverse()
         for engine in args.engines if rep % 2 else list(reversed(args.engines)):
-            with TemporaryDirectory(dir=args.scratch) as folder:
-                path = write_plan(Path(folder), engine, "full", args, extension)
-                if report_trial(pg, path, args, f"full_{engine}", rep) != rows:
-                    raise AssertionError("full refresh extraction count mismatch")
-                analytical(
-                    path.parent / "out.duckdb",
-                    source,
-                    args,
-                    rows,
-                    f"full_{engine}",
-                    rep,
-                    timed_samples=engine == args.engines[0],
-                )
+            for prefix, implementation in implementations:
+                case = f"{prefix}full_{engine}"
+                profile = rep == 1 and prefix == "optimized_" and engine == args.engines[0]
+                with TemporaryDirectory(dir=args.scratch) as folder:
+                    path = write_plan(Path(folder), engine, "full", args, extension)
+                    if (
+                        report_trial(pg, path, args, case, rep, implementation=implementation)
+                        != rows
+                    ):
+                        raise AssertionError("full refresh extraction count mismatch")
+                    analytical(
+                        path.parent / "out.duckdb",
+                        source,
+                        args,
+                        rows,
+                        case,
+                        rep,
+                        timed_samples=profile
+                        if args.baseline_source
+                        else engine == args.engines[0],
+                        compare_plans=profile,
+                        reference=reference,
+                    )
         if args.full_only:
             continue
         for strategy, ppm in (
@@ -621,6 +760,9 @@ def main():
     parser.add_argument("--fdw-mount", type=Path)
     parser.add_argument("--postgres-container")
     parser.add_argument("--full-only", action="store_true")
+    parser.add_argument(
+        "--baseline-source", type=Path, help="baseline src directory for paired trials"
+    )
     parser.add_argument("--measured-envelope", action="store_true")
     parser.add_argument("--omit-change-indexes", action="store_true")
     parser.add_argument("--worker", type=Path, help=argparse.SUPPRESS)
@@ -641,9 +783,15 @@ def main():
         parser.error("use at most 100000 rows per source batch and 64 DuckDB threads")
     if not 128 <= args.memory <= 1_048_576 or not 1 <= args.spill <= 1_048_576:
         parser.error("memory must be at least 128 MiB and spill must be positive")
-    if not args.full_only and (args.measured_envelope or args.omit_change_indexes):
-        parser.error("the measured envelope and reduced index layout require --full-only")
+    if not args.full_only and (
+        args.measured_envelope or args.omit_change_indexes or args.baseline_source
+    ):
+        parser.error(
+            "paired trials, the measured envelope and reduced index layout require --full-only"
+        )
     args.scratch = (args.scratch or Path.cwd()).resolve(strict=True)
+    if args.baseline_source:
+        args.baseline_source = args.baseline_source.resolve(strict=True)
     rows = args.millions * 1_000_000
     capacity = assess(
         args.scratch,
