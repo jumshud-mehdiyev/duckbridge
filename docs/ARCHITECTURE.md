@@ -19,7 +19,7 @@ flowchart LR
     O -.->|"Optional mapped Gold reads"| F["PostgreSQL foreign tables"]
 ```
 
-The configuration compiler rejects unknown fields, duplicate identifiers, dependency cycles and SQL relations outside the declared dependencies. The runner binds transformations to their candidate upstream relations. The psycopg engine uses read-only REPEATABLE READ and bounded fetches. Datasets use independent source snapshots. EXACT counts reconcile inside the dataset snapshot when enabled.
+The configuration compiler rejects unknown fields, duplicate identifiers, dependency cycles and SQL relations outside the declared dependencies. The runner binds transformations to their candidate upstream relations. The psycopg engine uses read-only REPEATABLE READ and bounded fetches. Datasets use independent source snapshots. EXACT counts reconcile inside the dataset snapshot when enabled. Native ATTACH runs the count in PostgreSQL within its verified read-only extraction snapshot. Validated full-refresh candidates are promoted by rename in their target schema within the publication transaction.
 
 Incremental and static/mutable scans verify the logical source UUID and update a checkpoint in the publication transaction. The incremental window is inclusive at both ends, with a bounded lookback and stable keys. Late writes outside that window need repair. Incremental hard deletes and tombstone application are out of scope. DATE_BATCH handles validated row-local projections with half-open date intervals. See [strategy contracts](STRATEGIES.md).
 

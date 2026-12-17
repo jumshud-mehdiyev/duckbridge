@@ -20,7 +20,7 @@ python -m pytest tests/unit
 source examples/synthetic/local-env.sh
 python -m pytest tests/integration
 python -m build --wheel
-bash tests/wheel-smoke.sh dist/duckbridge_etl-0.1.1-py3-none-any.whl
+bash tests/wheel-smoke.sh dist/duckbridge_etl-0.2.0-py3-none-any.whl
 docker compose down -v
 ```
 

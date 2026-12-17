@@ -14,3 +14,5 @@ This guide separates evidence DuckBridge records from policies an organization m
 | Access controls | Source grants are external. Optional serving registers approved Gold mappings with scoped PostgreSQL roles. | Direct file readers can access all native layers. Enforce access with database and OS controls. Review effective login grants and revoke them explicitly when retiring mappings. |
 
 Prioritize tested role separation, explicit publication retirement, and an export of dataset dependencies for existing catalogs. Consider ownership fields or column-level lineage only when a deployment has a concrete need. See [metadata](METADATA.md), [security](SECURITY.md), and [production adoption](../PRODUCTION_ADOPTION.md).
+
+Full-refresh candidate promotion commits the validated tables, publication IDs, checkpoint changes and receipt together. A failed promotion preserves the previous publication. Reconciliation still uses the committed DuckDB receipt to settle external metadata and serving outcomes. [Publication contract](ARCHITECTURE.md)
