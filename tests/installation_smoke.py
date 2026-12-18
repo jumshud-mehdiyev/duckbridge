@@ -9,6 +9,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from uuid import uuid4
 
 import psycopg
 from psycopg.conninfo import conninfo_to_dict, make_conninfo
@@ -165,6 +166,61 @@ with psycopg.connect(admin) as pg:
     assert result is not None and result[0] is not None
 
 
+approved_id = uuid4()
+incremental = root / "incremental"
+with psycopg.connect(admin) as pg:
+    pg.execute("CREATE SCHEMA IF NOT EXISTS duckbridge_source")
+    pg.execute(
+        "CREATE TABLE IF NOT EXISTS duckbridge_source.identity (singleton bool PRIMARY KEY, source_id uuid NOT NULL)"
+    )
+    pg.execute(
+        "INSERT INTO duckbridge_source.identity VALUES (true, %s) ON CONFLICT (singleton) DO UPDATE SET source_id=excluded.source_id",
+        [approved_id],
+    )
+    pg.execute(
+        "CREATE TABLE synthetic.changes (id bigint PRIMARY KEY, changed_at timestamptz NOT NULL)"
+    )
+    pg.execute("INSERT INTO synthetic.changes VALUES (1, now() - interval '1 day')")
+    pg.execute("GRANT USAGE ON SCHEMA duckbridge_source TO duckbridge_reader")
+    pg.execute("GRANT SELECT ON duckbridge_source.identity, synthetic.changes TO duckbridge_reader")
+arguments = (
+    "setup",
+    "--yes",
+    "--advanced",
+    "--workspace",
+    str(incremental),
+    "--dsn-env",
+    "SOURCE_DSN",
+    "--environment-only",
+    "--table",
+    "synthetic",
+    "changes",
+    "--watermark",
+    "changed_at",
+    "--start-at",
+    "2000-01-01T00:00:00+00:00",
+)
+assert (
+    "does not match"
+    in execute(*arguments, "--source-identity", str(uuid4()), expected=3)["diagnostic"]
+)
+assert not incremental.exists()
+execute(
+    *arguments,
+    "--source-identity",
+    str(approved_id),
+    "--metadata-activate",
+    "changes",
+    env={**environment, "DUCKBRIDGE_METADATA_DSN": admin},
+)
+with psycopg.connect(admin) as pg:
+    pg.execute("UPDATE duckbridge_source.identity SET source_id=%s", [uuid4()])
+execute("--config", str(incremental / "duckbridge.yaml"), "run", expected=3)
+with psycopg.connect(admin) as pg:
+    pg.execute("UPDATE duckbridge_source.identity SET source_id=%s", [approved_id])
+assert execute("--config", str(incremental / "duckbridge.yaml"), "run")["status"] == "succeeded"
+
+
 def interactive():
     fields = conninfo_to_dict(dsn)
     interactive_workspace = root / "interactive"
@@ -178,6 +234,8 @@ def interactive():
             "disable",
             "--schema",
             "synthetic",
+            "--first-run",
+            "--activate-schedule",
         )
     table_number = next(
         i for i, row in enumerate(inventory["tables"], 1) if row["table"] == "orders"
@@ -191,6 +249,9 @@ def interactive():
         ("Password (hidden)", fields["password"]),
         ("Table numbers", str(table_number)),
         ("Create this workspace", "y"),
+        ("Run the first extraction now", "y"),
+        ("Daily systemd user schedule", "01:37"),
+        ("Enable this timer", "y"),
     ]
     received = b""
     position = 0
@@ -212,7 +273,19 @@ def interactive():
     _, status = os.waitpid(pid, 0)
     assert os.waitstatus_to_exitcode(status) == 0
     assert fields["password"].encode() not in received
+    assert position == len(prompts)
     assert interactive_workspace.joinpath("duckbridge.yaml").is_file()
+    assert execute("--config", str(interactive_workspace / "duckbridge.yaml"), "status")[
+        "last_success"
+    ]
+    units = Path(os.environ["XDG_CONFIG_HOME"]) / "systemd/user"
+    (timer,) = units.glob("duckbridge-*.timer")
+    assert "01:37:00" in timer.read_text()
+    subprocess.run(
+        ["systemctl", "--user", "is-active", timer.name], check=True, stdout=subprocess.DEVNULL
+    )
+    subprocess.run(["systemctl", "--user", "disable", "--now", timer.name], check=True)
+
     return len(prompts)
 
 
@@ -223,7 +296,7 @@ print(
             "first_raw_after_install_seconds": first_raw_seconds,
             "automated_checks": calls,
             "interactive_inputs": inputs,
-            "documented_commands_through_first_extraction": 7,
+            "documented_commands_through_install_extraction_and_schedule": 4,
             "run_id_is_uuid": bool(re.fullmatch(r"[a-f0-9]{32}", published["run_id"])),
         }
     )

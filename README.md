@@ -34,9 +34,11 @@ flowchart LR
 
 [Architecture diagrams](docs/ARCHITECTURE.md) · [Strategy details](docs/STRATEGIES.md) · [Metadata and recovery](docs/METADATA.md) · [Governance](docs/GOVERNANCE.md) · [Security controls](docs/SECURITY.md)
 
-## Synthetic quickstart
+## Install on Linux amd64
 
-For a prepared Linux bundle and guided setup, see the [offline installation guide](docs/INSTALL_ARCHIVE.md).
+Download the application-only install candidate and its SHA-256 from a trusted source. Verify the digest before extracting the archive. A prepared host needs Python 3.12 with venv and ensurepip. The installer fetches hash-pinned wheels directly from PyPI, then can launch guided setup and offer a first extraction. Build a private offline bundle on a connected machine for air-gapped use. [Installation and troubleshooting](docs/INSTALL_ARCHIVE.md) · [Packaging workflow](https://github.com/jumshud-mehdiyev/duckbridge/actions/workflows/package-installation.yml)
+
+## Synthetic source-checkout quickstart
 
 Use a clean checkout, Bash, Python 3.12, and Docker with Compose v2. Docker is used for the synthetic source. Run these commands from the checkout root. The distribution is named `duckbridge-etl`. The Python import is `duckbridge`, and the CLI commands are `duckbridge` and `duckbridge-worker`. Build and install the wheel from the source checkout.
 

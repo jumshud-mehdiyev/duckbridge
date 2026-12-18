@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 # Run on a trusted Linux amd64 Python 3.12 build host with build installed.
 set -euo pipefail
-[[ ${1:-} == --local-use && $# == 2 ]] || {
-    echo 'Usage: packaging/linux/build.sh --local-use OUTPUT_DIRECTORY' >&2
+[[ $# == 2 && ( $1 == --local-use || $1 == --upstream-wheels ) ]] || {
+    echo 'Usage: packaging/linux/build.sh {--local-use|--upstream-wheels} OUTPUT_DIRECTORY' >&2
     exit 2
 }
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 cd "$root"
+export SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)
 out=$(mkdir -p "$2" && realpath "$2")
 python=${DUCKBRIDGE_PYTHON:-python3.12}
 version=$("$python" - <<'PY'
@@ -29,8 +30,15 @@ cp -r examples/synthetic/sql "$bundle/templates/"
 cp docs/INSTALL_ARCHIVE.md "$bundle/INSTALL.md"
 cp LICENSE "$bundle/notices/DuckBridge-LICENSE"
 cp docs/LICENSING.md "$bundle/notices/LICENSING.md"
+cp docs/BINARY_DISTRIBUTION.md "$bundle/notices/BINARY_DISTRIBUTION.md"
 cp docs/sbom/python-runtime.cdx.json "$bundle/"
-"$python" -m pip download --only-binary=:all: --no-deps     --dest "$bundle/wheelhouse" --requirement "$bundle/runtime-lock.txt"
+if [[ $1 == --local-use ]]; then
+    "$python" -Im pip --isolated download --index-url https://pypi.org/simple \
+        --require-hashes --only-binary=:all: --no-deps --no-cache-dir \
+        --dest "$bundle/wheelhouse" --requirement "$bundle/runtime-lock.txt"
+else
+    touch "$bundle/UPSTREAM_WHEELS_REQUIRED"
+fi
 "$python" - "$bundle" "$version" <<'PY'
 from email.parser import BytesParser
 import json
@@ -66,13 +74,18 @@ for wheel in sorted((bundle/"wheelhouse").glob("*.whl")):
                     destination.parent.mkdir(parents=True, exist_ok=True)
                     destination.write_bytes(archive.read(member))
         (notices/"METADATA").write_bytes(archive.read(metadata))
-assert found==expected
+if (bundle/"UPSTREAM_WHEELS_REQUIRED").exists():
+    assert found=={"duckbridge-etl":sys.argv[2]}
+else:
+    assert found==expected
+
 PY
 printf '%s\n' "$version" > "$bundle/VERSION"
 (
     cd "$bundle"
     find . -type f ! -name SHA256SUMS -print0 | LC_ALL=C sort -z | xargs -0 sha256sum > SHA256SUMS
 )
-tar -C "$scratch" -czf "$out/$name.tar.gz" "$name"
+tar -C "$scratch" --sort=name --owner=0 --group=0 --numeric-owner \
+    --mtime="@$SOURCE_DATE_EPOCH" -cf - "$name" | gzip -n > "$out/$name.tar.gz"
 (cd "$out" && sha256sum "$name.tar.gz" > "$name.tar.gz.sha256")
 printf 'Archive: %s/%s.tar.gz\n' "$out" "$name"

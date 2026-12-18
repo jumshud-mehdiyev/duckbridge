@@ -2,18 +2,38 @@
 set -euo pipefail
 bundle=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 source "$bundle/common.sh"
+if [[ $mode == system ]]; then
+    root_owned_path "$bundle" && root_owned_path "$bundle/common.sh" && root_owned_path "$bundle/install.sh" &&
+        [[ -z "$(find "$bundle" -mindepth 1 \( ! -user root -o -perm /022 -o -type l \) -print -quit)" ]] || {
+        echo 'Stage the verified archive in a root-owned, non-writable directory before system installation' >&2; exit 2;
+    }
+fi
+if (( provision )) && [[ $mode != system || $rollback == 1 ]]; then
+    echo '--create-service-account requires a system installation' >&2; exit 2
+fi
 confirmation "Install or switch DuckBridge application files at $prefix"
 if (( ! rollback )); then
     [[ "$(uname -s):$(uname -m)" == Linux:x86_64 ]] || {
         echo 'This bundle requires Linux amd64' >&2; exit 2;
     }
-    "$python" - <<'PY'
-import os, sys
+    command -v "$python" >/dev/null || {
+        echo 'Install Python 3.12 with venv/ensurepip through your OS administrator, then supply --python' >&2; exit 2;
+    }
+    "$python" -I - <<'PY'
+import os, sys, ensurepip, venv
 assert sys.version_info[:2]==(3,12), "Supply a prepared Python 3.12 with --python"
 libc=os.confstr("CS_GNU_LIBC_VERSION")
 assert libc and libc.startswith("glibc ") and tuple(map(int,libc.split()[1].split("."))) >= (2,28), "glibc 2.28 or newer required"
 PY
-    (cd "$bundle" && sha256sum -c --quiet SHA256SUMS)
+    (cd "$bundle" && sha256sum -c --quiet --strict SHA256SUMS)
+    if [[ -f "$bundle/UPSTREAM_WHEELS_REQUIRED" ]] && (( ! online )); then
+        echo 'This application-only bundle needs --online to download hash-pinned wheels from PyPI' >&2
+        exit 2
+    fi
+    if [[ ! -f "$bundle/UPSTREAM_WHEELS_REQUIRED" ]] && (( online )); then
+        echo 'Use the offline archive without --online' >&2
+        exit 2
+    fi
 fi
 lock_prefix
 safe_link current && safe_link previous || {
@@ -61,7 +81,7 @@ if [[ ! -f "$path/.duckbridge-install" ]]; then
     mkdir -- "$path"
     touch "$path/.duckbridge-building"
     created=1
-    "$python" -m venv "$path" || {
+    "$python" -Im venv "$path" || {
         echo 'The prepared Python 3.12 must include venv and ensurepip' >&2; exit 3;
     }
     wheels=()
@@ -73,6 +93,11 @@ if [[ ! -f "$path/.duckbridge-install" ]]; then
         }
         wheels+=("$wheel")
     done
+    if (( online )); then
+        "$path/bin/python" -Im pip --isolated install --index-url https://pypi.org/simple \
+            --require-hashes --only-binary=:all: --no-deps --no-cache-dir --disable-pip-version-check \
+            --requirement "$bundle/runtime-lock.txt"
+    fi
     "$path/bin/python" -Im pip --isolated install --no-index --no-deps \
         --no-cache-dir --disable-pip-version-check "${wheels[@]}"
     "$path/bin/python" -Im pip --isolated check
@@ -86,4 +111,36 @@ if [[ "$(readlink "$prefix/current" 2>/dev/null || true)" != "$target" ]]; then
     atomic_link "$target" current
 fi
 printf 'Installed %s/bin/duckbridge\n' "$prefix/current"
-printf 'For setup, add %s/current/bin to PATH. Run setup under the intended service account.\n' "$prefix"
+flock -u 9
+exec 9>&-
+if (( provision )); then
+    service_home=/var/lib/duckbridge
+    if ! getent passwd duckbridge >/dev/null; then
+        shell=$(command -v nologin)
+        useradd --system --no-create-home --home-dir "$service_home" --shell "$shell" duckbridge
+    fi
+    IFS=: read -r _ _ uid gid _ home shell < <(getent passwd duckbridge)
+    [[ $uid != 0 && $home == "$service_home" && ${shell##*/} == nologin ]] || {
+        echo 'Existing duckbridge account does not match the dedicated service identity' >&2; exit 2;
+    }
+    if [[ ! -e "$service_home" && ! -L "$service_home" ]]; then
+        install -d -m 0700 -o "$uid" -g "$gid" "$service_home"
+    fi
+    [[ ! -L "$service_home" && -d "$service_home" && $(stat -c '%u:%a' "$service_home") == "$uid:700" ]] || {
+        echo 'Dedicated service home must be private, owned by duckbridge and a real directory' >&2; exit 2;
+    }
+fi
+launcher="$prefix/current/bin/duckbridge"
+if (( ! confirmed )) && [[ $setup_mode == ask ]] && { [[ $mode == user ]] || (( provision )); }; then
+    options=(--first-run)
+    if (( advanced_setup )); then options+=(--advanced); fi
+    read -r -p 'Launch setup now? [y/N] ' answer
+    if [[ $answer == [yY] ]]; then
+        if [[ $mode == system ]]; then
+            exec runuser -u duckbridge -- env -i HOME="$service_home" PATH="$prefix/current/bin:/usr/bin:/bin" \
+                "$launcher" setup "${options[@]}"
+        fi
+        exec env PATH="$prefix/current/bin:$PATH" "$launcher" setup "${options[@]}" --activate-schedule
+    fi
+fi
+printf 'For setup run %q setup under the intended account.\n' "$launcher"

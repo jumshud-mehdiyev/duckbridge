@@ -11,21 +11,25 @@ import re
 import shlex
 import shutil
 import stat
+import subprocess
+import sys
 from collections.abc import Iterator
 from contextlib import contextmanager
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from typing import Any
+from uuid import UUID
 
 import duckdb
 import psycopg
 import yaml
+from psycopg import sql
 from psycopg.conninfo import make_conninfo
 
-from .config import Config, Plan, compile_config
+from .config import Config, Plan, compile_config, load_config
 from .discovery import discover
 from .host import inspect_host
-from .metadata import connect, migrate
+from .metadata import activate, connect, import_revision, migrate
 from .storage import RunError, initialize, writer
 
 SECRET_ENV = "DUCKBRIDGE_SETUP_DSN"
@@ -203,6 +207,101 @@ def guarded_resources(
     return values
 
 
+def configure_incremental(
+    config: dict[str, Any], tables: list[dict[str, Any]], args: argparse.Namespace, dsn: str
+) -> None:
+    if len(tables) != 1 or not args.source_identity or not args.start_at:
+        raise RunError("Incremental setup requires one table, --source-identity and --start-at")
+    row = tables[0]
+    columns = {column["name"]: column for column in config["datasets"][0]["columns"]}
+    watermark = args.watermark
+    if (
+        watermark not in columns
+        or columns[watermark]["type"] != "TIMESTAMPTZ"
+        or columns[watermark]["nullable"]
+    ):
+        raise RunError("Select a non-null TIMESTAMPTZ watermark from discovery")
+    keys = row["primary_key"]
+    if not keys or any(key not in columns for key in keys):
+        raise RunError("Guided incremental setup requires a mapped primary key")
+    try:
+        expected = UUID(args.source_identity)
+        with psycopg.connect(
+            dsn,
+            connect_timeout=5,
+            tcp_user_timeout=5000,
+            options="-c statement_timeout=5000 -c search_path=pg_catalog",
+        ) as conn:
+            conn.read_only = True
+            identities = conn.execute(
+                "SELECT source_id FROM duckbridge_source.identity WHERE singleton IS TRUE LIMIT 2"
+            ).fetchall()
+    except (ValueError, psycopg.Error):
+        raise RunError(
+            "Source identity verification failed. Ask the source owner to verify it."
+        ) from None
+    if identities != [(expected,)]:
+        raise RunError("Source identity does not match the independently supplied UUID")
+    config["sources"][0]["expected_identity"] = str(expected)
+    config["datasets"][0]["extract"].update(
+        load_type="INCREMENTAL",
+        incremental={
+            "keys": keys,
+            "watermark": watermark,
+            "start_at": args.start_at,
+            "lookback_days": args.lookback_days,
+        },
+    )
+
+
+def activate_user_schedule(workspace: Path, at: str) -> None:
+    import pwd
+
+    files = schedule_files(workspace / "duckbridge.yaml", "systemd", at=at)
+    executable = shutil.which("systemctl")
+    if executable is None:
+        raise RunError("No systemd user manager. Use the generated template or manual runs.")
+    tag = hashlib.sha256(os.fsencode(workspace)).hexdigest()[:12]
+    name = f"duckbridge-{tag}"
+    files["duckbridge.timer"] = files["duckbridge.timer"].replace(
+        "[Timer]\n", f"[Timer]\nUnit={name}.service\n"
+    )
+    print(
+        f"Activate {name}.timer as {pwd.getpwuid(os.getuid()).pw_name}, daily at {at} local time?"
+    )
+    for filename, body in files.items():
+        print(f"{name}{Path(filename).suffix}\n{body}")
+    if input("Enable this timer? [y/N]: ").strip().lower() != "y":
+        return
+    units = account_root().parent / "systemd/user"
+    units.mkdir(mode=0o700, parents=True, exist_ok=True)
+    created: list[Path] = []
+    try:
+        for filename, body in files.items():
+            path = units / f"{name}{Path(filename).suffix}"
+            write_new(path, body)
+            created.append(path)
+        for command in (["daemon-reload"], ["enable", "--now", f"{name}.timer"]):
+            subprocess.run([executable, "--user", *command], check=True, timeout=15)
+    except (OSError, subprocess.SubprocessError):
+        if len(created) == len(files):
+            try:
+                subprocess.run(
+                    [executable, "--user", "disable", "--now", f"{name}.timer"],
+                    check=True,
+                    timeout=15,
+                )
+            except (OSError, subprocess.SubprocessError):
+                raise RunError(
+                    f"Timer activation is uncertain. Inspect {name}.timer before retrying."
+                ) from None
+        for path in created:
+            path.unlink()
+        raise RunError(
+            "Timer activation failed. Check the systemd user manager or run manually."
+        ) from None
+
+
 def setup(args: argparse.Namespace) -> dict[str, Any]:
     interactive = not args.yes and os.isatty(0)
     if not interactive and not args.dry_run and not args.yes:
@@ -224,6 +323,16 @@ def setup(args: argparse.Namespace) -> dict[str, Any]:
             )
         if not args.probe_fdw and os.environ.get("DUCKBRIDGE_FDW_DSN"):
             args.probe_fdw = input("Check the configured Gold FDW endpoint? [y/N]: ").lower() == "y"
+    if (
+        interactive
+        and args.advanced
+        and args.environment_only
+        and not args.metadata_activate
+        and os.environ.get("DUCKBRIDGE_METADATA_DSN")
+    ):
+        args.metadata_activate = (
+            input("Import and activate for metadata pipeline [skip]: ").strip() or None
+        )
     if args.metadata_init and not args.advanced:
         raise RunError("Metadata initialization requires --advanced and explicit confirmation")
     if args.metadata_init and not os.environ.get("DUCKBRIDGE_METADATA_DSN"):
@@ -244,6 +353,49 @@ def setup(args: argparse.Namespace) -> dict[str, Any]:
         supported_only=args.supported_columns_only,
     )
     compile_config(Config.model_validate(config), workspace, "setup")
+    if interactive and args.advanced and not args.watermark and len(tables) == 1:
+        if (
+            input("Configure incremental extraction with a source-owner contract? [y/N]: ")
+            .strip()
+            .lower()
+            == "y"
+        ):
+            print(
+                "Use a non-null TIMESTAMPTZ that advances on every insert/update. Deletes are ignored."
+            )
+            args.watermark = input(f"Watermark from {tables[0]['watermark_candidates']}: ").strip()
+            args.source_identity = input("Source-owner verified identity UUID: ").strip()
+            args.start_at = input("Inclusive initial timestamp with time zone: ").strip()
+    if args.watermark or args.source_identity or args.start_at:
+        if not args.advanced or not args.watermark:
+            raise RunError("Use --advanced and explicitly select and approve --watermark")
+        configure_incremental(config, tables, args, dsn)
+    if args.metadata_activate and (
+        not args.advanced
+        or not args.environment_only
+        or not os.environ.get("DUCKBRIDGE_METADATA_DSN")
+    ):
+        raise RunError(
+            "Activation needs --advanced, --environment-only and an approved metadata DSN"
+        )
+    if args.first_run and not interactive:
+        raise RunError("Use a terminal for first-run confirmation, or run the CLI separately")
+    if args.activate_schedule and (not interactive or args.environment_only):
+        raise RunError("User timer activation needs a terminal and local runtime credentials")
+    if args.native_artifact:
+        if not args.advanced or not args.native_sha256:
+            raise RunError("Use --advanced and supply a trusted --native-sha256 for the artifact")
+        try:
+            with os.fdopen(
+                os.open(args.native_artifact, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb"
+            ) as stream:
+                info = os.fstat(stream.fileno())
+                if not stat.S_ISREG(info.st_mode) or info.st_size > 128 * 2**20:
+                    raise OSError
+                if hashlib.file_digest(stream, "sha256").hexdigest() != args.native_sha256:
+                    raise RunError("Native scanner integrity check failed")
+        except OSError:
+            raise RunError("Could not read a bounded regular scanner artifact") from None
     schedule = args.schedule
     if interactive and args.advanced and schedule is None:
         schedule = input("Schedule template [none/systemd/cron]: ").strip().lower() or None
@@ -255,7 +407,14 @@ def setup(args: argparse.Namespace) -> dict[str, Any]:
         "config_path": str(workspace / "duckbridge.yaml"),
         "source": {"server_version_num": found["server_version_num"], "tables": len(tables)},
         "resources": resources,
-        "strategy": "standard psycopg full refresh",
+        "strategy": "psycopg incremental upsert"
+        if args.watermark
+        else "standard psycopg full refresh",
+        "metadata_activation": args.metadata_activate,
+        "native_scanner": "digest verified; deployment qualification required"
+        if args.native_artifact
+        else "not checked",
+        "fdw_guidance": "See docs/SERVING.md for approved mapping registration and rollback.",
         "host": host,
         "metadata_migration_requested": args.metadata_init,
         "credential_storage": "environment" if args.environment_only else "private_local_file",
@@ -287,14 +446,33 @@ def setup(args: argparse.Namespace) -> dict[str, Any]:
     except BaseException:
         shutil.rmtree(workspace)
         raise
-    if args.metadata_init:
+    if args.metadata_init or args.metadata_activate:
         try:
             with connect() as pg:
-                migrate(pg)
+                if args.metadata_init:
+                    migrate(pg)
+                if args.metadata_activate:
+                    revision = import_revision(
+                        pg, workspace / "duckbridge.yaml", args.metadata_activate, None
+                    )
+                    activate(pg, args.metadata_activate, revision)
+                    preview["revision_id"] = str(revision)
         except psycopg.Error:
             raise RunError(
-                "Workspace initialized. Metadata migration failed. Check the migration role and DSN."
+                "Workspace initialized. Metadata setup failed. Check the migration role and DSN."
             ) from None
+    if args.first_run:
+        from .runner import run
+
+        config_path = workspace / "duckbridge.yaml"
+        if input("Run the first extraction now? [y/N]: ").strip().lower() == "y":
+            plan = load_config(config_path)
+            with scoped_secret(config_path, plan):
+                preview["first_extraction"] = run(plan)
+    if args.activate_schedule:
+        answer = input(f"Daily systemd user schedule time [{args.at}], or 'skip': ").strip()
+        if answer != "skip":
+            activate_user_schedule(workspace, answer or args.at)
     return {"status": "initialized", **preview}
 
 
@@ -327,14 +505,36 @@ def fdw_status() -> dict[str, str | None]:
             dsn, connect_timeout=5, tcp_user_timeout=5000, options="-c statement_timeout=5000"
         ) as conn:
             conn.read_only = True
-            entry = conn.execute(
-                "SELECT extversion FROM pg_catalog.pg_extension WHERE extname='duckdb_fdw'"
-            ).fetchone()
+            entry = conn.execute("""
+                SELECT extversion,nspname FROM pg_catalog.pg_extension
+                JOIN pg_catalog.pg_namespace n ON n.oid=extnamespace
+                WHERE extname='duckdb_fdw'
+            """).fetchone()
+            if not entry:
+                return {"status": "missing", "version": None}
+            if conn.info.server_version // 10000 != 15 or entry[0] != "2.0.2":
+                return {"status": "version_mismatch", "version": entry[0]}
+            try:
+                row = conn.execute(
+                    sql.SQL("SELECT {}.duckdb_fdw_runtime_fingerprint()").format(
+                        sql.Identifier(entry[1])
+                    )
+                ).fetchone()
+            except psycopg.Error:
+                return {"status": "runtime_unverified", "version": entry[0]}
+            runtime = row[0] if row and isinstance(row[0], dict) else {}
+            matches = (
+                runtime.get("duckdb_version") == "v2.0.1"
+                and runtime.get("peer_loaded") is False
+                and runtime.get("source_unproven") is False
+            )
             return {
-                "status": "detected" if entry else "missing",
-                "version": entry[0] if entry else None,
+                "status": "versions_match_serving_checks_required"
+                if matches
+                else "runtime_unverified",
+                "version": entry[0],
             }
-    except psycopg.Error:
+    except (psycopg.Error, ValueError):
         return {"status": "unreachable", "version": None}
 
 
@@ -407,7 +607,12 @@ def schedule_files(
     if not re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]", at):
         raise RunError("Choose a local time in HH:MM format")
     hour, minute = (int(part) for part in at.split(":"))
-    executable = shutil.which("duckbridge")
+    launcher = Path(sys.argv[0]).absolute()
+    executable = (
+        str(launcher)
+        if launcher.name == "duckbridge" and launcher.is_file()
+        else shutil.which("duckbridge")
+    )
     if executable is None:
         raise RunError(
             "Install DuckBridge and put its bin directory on PATH before exporting schedules"
@@ -465,7 +670,22 @@ def add_operator_commands(commands: argparse._SubParsersAction, positive) -> Non
     setup_parser.add_argument("--workspace", type=Path)
     setup_parser.add_argument("--advanced", action="store_true")
     setup_parser.add_argument("--environment-only", action="store_true")
+    setup_parser.add_argument("--first-run", action="store_true")
     setup_parser.add_argument("--metadata-init", action="store_true")
+    setup_parser.add_argument("--metadata-activate", metavar="PIPELINE")
+    setup_parser.add_argument(
+        "--watermark", help="Approve this source timestamp as the upsert watermark"
+    )
+    setup_parser.add_argument("--source-identity", metavar="UUID")
+    setup_parser.add_argument("--lookback-days", type=int, default=1)
+    setup_parser.add_argument("--start-at", help="Inclusive initial timestamp with time zone")
+    setup_parser.add_argument("--native-artifact", type=Path)
+    setup_parser.add_argument("--native-sha256")
+    setup_parser.add_argument(
+        "--activate-schedule",
+        action="store_true",
+        help="Review and optionally activate a local systemd user timer",
+    )
     setup_parser.add_argument("--probe-fdw", action="store_true")
     setup_parser.add_argument("--schedule", choices=("systemd", "cron"))
     setup_parser.add_argument("--at", default="02:00")

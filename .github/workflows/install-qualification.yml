@@ -105,6 +105,15 @@ jobs:
           echo "::add-mask::$DUCKBRIDGE_ADMIN_PASSWORD"
           echo "::add-mask::$DUCKBRIDGE_READER_PASSWORD"
           source examples/synthetic/local-env.sh
+          sudo loginctl enable-linger "$(id -un)"
+          export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+          export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+          for _ in $(seq 1 30); do
+            systemctl --user status >/dev/null 2>&1 || [[ -S "$XDG_RUNTIME_DIR/bus" ]] && break
+            sleep 0.2
+          done
+          export XDG_CONFIG_HOME="$work/qa-config"
+          mkdir -m 0700 "$XDG_CONFIG_HOME"
           python tests/installation_smoke.py "$work" | tee "$work/evidence/setup.jsonl"
           duckbridge --config "$work/workspace/duckbridge.yaml" schedule --system-user "$(id -un)" |
             python -c 'import json, sys; print(json.load(sys.stdin)["files"]["duckbridge.service"], end="")' |
@@ -146,9 +155,12 @@ jobs:
               assert con.execute("SELECT count(*) FROM ops.publication_receipts").fetchone() == (2,)
           PY
           cd "$GITHUB_WORKSPACE"
-          sudo unshare --net bash "$bundle/install.sh" --system --yes \
-            --python "$(command -v python3.12)" --prefix "$work/system-install"
-          test -x "$work/system-install/current/bin/duckbridge"
+          sudo install -d -m 0755 /opt/duckbridge-install-qa
+          sudo cp -r "$bundle" /opt/duckbridge-install-qa/bundle
+          sudo unshare --net bash /opt/duckbridge-install-qa/bundle/install.sh --system --yes \
+            --create-service-account --python "$(command -v python3.12)" --prefix /opt/duckbridge-install-qa/runtime
+          sudo runuser -u duckbridge -- /opt/duckbridge-install-qa/runtime/current/bin/duckbridge doctor
+          test "$(sudo stat -c %a /var/lib/duckbridge)" = 700
           bash "$bundle/uninstall.sh" --yes --prefix "$prefix"
           test ! -L "$prefix/current"
           test -s "$work/workspace/state/analytics.duckdb"

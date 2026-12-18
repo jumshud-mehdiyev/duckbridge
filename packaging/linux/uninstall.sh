@@ -2,7 +2,7 @@
 set -euo pipefail
 bundle=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 source "$bundle/common.sh"
-(( ! rollback )) || exit 2
+(( ! rollback && ! online && ! provision && ! advanced_setup )) || exit 2
 [[ -d "$prefix" ]] || exit 0
 confirmation "Remove active DuckBridge launcher links at $prefix"
 lock_prefix

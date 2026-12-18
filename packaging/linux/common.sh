@@ -5,12 +5,24 @@ confirmed=0
 prefix=
 python=${DUCKBRIDGE_PYTHON:-python3.12}
 rollback=0
+online=0
+provision=0
+setup_mode=ask
+advanced_setup=0
 while (($#)); do
     case "$1" in
         --yes) confirmed=1; shift ;;
         --system) mode=system; shift ;;
         --prefix) prefix=${2:?missing directory}; shift 2 ;;
         --python) python=${2:?missing interpreter}; shift 2 ;;
+        --help)
+            echo 'Options: --yes --system --prefix DIR --python PATH --rollback'
+            echo 'Install only: --online --no-setup --advanced-setup --create-service-account'
+            exit 0 ;;
+        --online) online=1; shift ;;
+        --advanced-setup) advanced_setup=1; shift ;;
+        --no-setup) setup_mode=skip; shift ;;
+        --create-service-account) provision=1; shift ;;
         --rollback) rollback=1; shift ;;
         *) echo "Unknown installer option" >&2; exit 2 ;;
     esac
@@ -32,6 +44,15 @@ prefix=${prefix%/}
 [[ ! -L "$prefix" ]] || { echo 'Installation prefix cannot be a symlink' >&2; exit 2; }
 prefix=$(realpath -m -- "$prefix")
 [[ "$prefix" != / ]]
+root_owned_path() {
+    local path=$1 permissions
+    while [[ "$path" != / ]]; do
+        [[ ! -L "$path" && "$(stat -c %u -- "$path")" == 0 ]] || return 1
+        permissions=$(stat -c %a -- "$path")
+        (( (8#$permissions & 022) == 0 )) || return 1
+        path=$(dirname -- "$path")
+    done
+}
 confirmation() {
     if (( ! confirmed )); then
         [[ -t 0 ]] || { echo 'Use --yes for unattended operation' >&2; exit 2; }
@@ -40,6 +61,11 @@ confirmation() {
     fi
 }
 lock_prefix() {
+    if [[ $mode == system ]]; then
+        root_owned_path "$(dirname -- "$prefix")" || {
+            echo 'System prefix must have existing root-owned, non-writable ancestors' >&2; exit 2;
+        }
+    fi
     mkdir -p -- "$prefix"
     [[ ! -L "$prefix/.install-lock" && -O "$prefix" ]] || {
         echo 'Installation prefix must be owned by the installer account' >&2; exit 2;
@@ -54,7 +80,7 @@ lock_prefix() {
         echo 'Use a new dedicated installation prefix' >&2
         exit 2
     fi
-    exec 9>"$prefix/.install-lock"
+    exec 9>>"$prefix/.install-lock"
     flock -x 9
     touch "$prefix/.duckbridge-prefix"
 }
@@ -62,5 +88,5 @@ safe_link() {
     local link=$1 target
     [[ -L "$prefix/$link" ]] || { [[ ! -e "$prefix/$link" ]]; return; }
     target=$(readlink -- "$prefix/$link")
-    [[ "$target" =~ ^releases/[0-9]+\.[0-9]+\.[0-9]+-[a-f0-9]+$ ]]         && [[ -f "$prefix/$target/.duckbridge-install" ]]
+    [[ "$target" =~ ^releases/[0-9]+\.[0-9]+\.[0-9]+-[a-f0-9]+$ ]]         && [[ ! -L "$prefix/releases" && ! -L "$prefix/$target" && -f "$prefix/$target/.duckbridge-install" ]]
 }

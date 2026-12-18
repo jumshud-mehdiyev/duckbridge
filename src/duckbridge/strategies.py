@@ -7,6 +7,7 @@ import json
 import time
 from collections.abc import Callable
 from datetime import date, datetime, timedelta
+from uuid import UUID
 
 import duckdb
 
@@ -172,6 +173,11 @@ def apply_changes(
     expected_source = saved[2] if saved is not None else None
     if saved is not None and expected_source is None:
         raise RunError("legacy_checkpoint_requires_rebuild")
+    if source.expected_identity is not None:
+        approved = UUID(source.expected_identity)
+        if expected_source is not None and expected_source != approved:
+            raise RunError("source_identity_mismatch")
+        expected_source = approved
     streamed, exact, cutoff, source_id = extract_window(
         db, delta, dataset, source, prior, expected_source
     )
