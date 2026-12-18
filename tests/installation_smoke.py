@@ -224,23 +224,28 @@ assert execute("--config", str(incremental / "duckbridge.yaml"), "run")["status"
 def interactive():
     fields = conninfo_to_dict(dsn)
     interactive_workspace = root / "interactive"
+    all_tables = execute("discover", "--dsn-env", "SOURCE_DSN", "--dry-run")["tables"]
+    table_number = next(
+        i
+        for i, row in enumerate(all_tables, 1)
+        if (row["schema"], row["table"]) == ("synthetic", "orders")
+    )
     pid, fd = pty.fork()
     if pid == 0:
         os.execlp(
-            "duckbridge",
-            "duckbridge",
-            "setup",
-            "--sslmode",
+            "bash",
+            "bash",
+            str(root / "duckbridge-0.2.0-linux-amd64/install.sh"),
+            "--prefix",
+            str(root / "user-install"),
+            "--python",
+            sys.executable,
+            "--setup-sslmode",
             "disable",
-            "--schema",
-            "synthetic",
-            "--first-run",
-            "--activate-schedule",
         )
-    table_number = next(
-        i for i, row in enumerate(inventory["tables"], 1) if row["table"] == "orders"
-    )
     prompts = [
+        ("Install or switch DuckBridge", "y"),
+        ("Launch setup now", "y"),
         ("New workspace directory", str(interactive_workspace)),
         ("PostgreSQL host", fields["host"]),
         ("PostgreSQL port", fields["port"]),

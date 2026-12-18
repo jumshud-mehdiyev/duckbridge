@@ -132,7 +132,7 @@ flock -u 9
 exec 9>&-
 launcher="$prefix/current/bin/duckbridge"
 if (( ! confirmed )) && [[ $setup_mode == ask ]] && { [[ $mode == user ]] || (( provision )); }; then
-    options=(--first-run)
+    options=(--first-run --sslmode "$setup_sslmode")
     if (( advanced_setup )); then options+=(--advanced); fi
     read -r -p 'Launch setup now? [y/N] ' answer
     if [[ $answer == [yY] ]]; then

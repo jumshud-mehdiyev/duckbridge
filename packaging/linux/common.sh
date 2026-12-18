@@ -9,6 +9,7 @@ online=0
 provision=0
 setup_mode=ask
 advanced_setup=0
+setup_sslmode=verify-full
 while (($#)); do
     case "$1" in
         --yes) confirmed=1; shift ;;
@@ -17,9 +18,13 @@ while (($#)); do
         --python) python=${2:?missing interpreter}; shift 2 ;;
         --help)
             echo 'Options: --yes --system --prefix DIR --python PATH --rollback'
-            echo 'Install only: --online --no-setup --advanced-setup --create-service-account'
+            echo 'Install only: --online --no-setup --advanced-setup --setup-sslmode MODE --create-service-account'
             exit 0 ;;
         --online) online=1; shift ;;
+        --setup-sslmode)
+            setup_sslmode=${2:?missing setup TLS mode}
+            case "$setup_sslmode" in verify-full|require|disable) ;; *) echo 'Invalid setup TLS mode' >&2; exit 2;; esac
+            shift 2 ;;
         --advanced-setup) advanced_setup=1; shift ;;
         --no-setup) setup_mode=skip; shift ;;
         --create-service-account) provision=1; shift ;;
