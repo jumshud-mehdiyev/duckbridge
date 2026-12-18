@@ -213,7 +213,7 @@ def configure_incremental(
     if len(tables) != 1 or not args.source_identity or not args.start_at:
         raise RunError("Incremental setup requires one table, --source-identity and --start-at")
     row = tables[0]
-    columns = {column["name"]: column for column in config["datasets"][0]["columns"]}
+    columns = {column["target"]: column for column in config["datasets"][0]["columns"]}
     watermark = args.watermark
     if (
         watermark not in columns

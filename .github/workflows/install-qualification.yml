@@ -190,7 +190,7 @@ jobs:
         run: |
           set -o pipefail
           work="$RUNNER_TEMP/duckbridge-install-qa"
-          image=registry.access.redhat.com/ubi8/python-312:latest
+          image=registry.access.redhat.com/ubi8/python-312@sha256:5ada8a066822186cb42ba6ce4be257e87cc2adfebb57a035af3ef6fbbc12d4eb
           result=failed
           if timeout 180 docker pull "$image" && timeout 120 docker run --rm --network none \
             --mount "type=bind,src=$work/duckbridge-0.2.0-linux-amd64,dst=/bundle,readonly" \

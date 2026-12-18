@@ -33,9 +33,10 @@ def execute(*args, expected=0, env=None):
         timeout=30,
         env=env or environment,
     )
-    assert result.returncode == expected, (args, result.returncode)
     assert dsn not in result.stdout + result.stderr
     assert "bad-password-canary" not in result.stdout + result.stderr
+    assert conninfo_to_dict(dsn)["password"] not in result.stdout + result.stderr
+    assert result.returncode == expected, (args, result.returncode, result.stdout, result.stderr)
     return json.loads(result.stdout)
 
 
@@ -230,6 +231,7 @@ def interactive():
         for i, row in enumerate(all_tables, 1)
         if (row["schema"], row["table"]) == ("synthetic", "orders")
     )
+    interactive_started = time.monotonic()
     pid, fd = pty.fork()
     if pid == 0:
         os.execlp(
@@ -237,7 +239,7 @@ def interactive():
             "bash",
             str(root / "duckbridge-0.2.0-linux-amd64/install.sh"),
             "--prefix",
-            str(root / "user-install"),
+            str(root / "interactive-install"),
             "--python",
             sys.executable,
             "--setup-sslmode",
@@ -291,16 +293,17 @@ def interactive():
     )
     subprocess.run(["systemctl", "--user", "disable", "--now", timer.name], check=True)
 
-    return len(prompts)
+    return len(prompts), round(time.monotonic() - interactive_started, 3)
 
 
-inputs = interactive()
+inputs, interactive_seconds = interactive()
 print(
     json.dumps(
         {
             "first_raw_after_install_seconds": first_raw_seconds,
             "automated_checks": calls,
             "interactive_inputs": inputs,
+            "interactive_install_to_timer_seconds": interactive_seconds,
             "documented_commands_through_install_extraction_and_schedule": 4,
             "run_id_is_uuid": bool(re.fullmatch(r"[a-f0-9]{32}", published["run_id"])),
         }
