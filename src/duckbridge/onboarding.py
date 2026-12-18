@@ -43,9 +43,9 @@ def write_new(path: Path, contents: str) -> None:
 
 
 @contextmanager
-def scoped_secret(config: Path) -> Iterator[None]:
+def scoped_secret(config: Path, plan: Plan) -> Iterator[None]:
     file = config.parent / SECRET_FILE
-    if SECRET_ENV in os.environ:
+    if SECRET_ENV in os.environ or all(s.dsn_env != SECRET_ENV for s in plan.sources.values()):
         yield
         return
     try:
@@ -226,6 +226,8 @@ def setup(args: argparse.Namespace) -> dict[str, Any]:
             args.probe_fdw = input("Check the configured Gold FDW endpoint? [y/N]: ").lower() == "y"
     if args.metadata_init and not args.advanced:
         raise RunError("Metadata initialization requires --advanced and explicit confirmation")
+    if args.metadata_init and not os.environ.get("DUCKBRIDGE_METADATA_DSN"):
+        raise RunError("Set DUCKBRIDGE_METADATA_DSN for the approved migration role")
     dsn = source_dsn(args)
     found = discover(dsn, args.schema, None)
     tables = select_tables(found["tables"], args.table, interactive=interactive)
@@ -353,7 +355,7 @@ def doctor(config: Path | None, plan: Plan | None, *, probe_fdw: bool) -> dict[s
         "fdw": fdw_status() if probe_fdw else {"status": "not_probed"},
     }
     if config and plan:
-        with scoped_secret(config):
+        with scoped_secret(config, plan):
             for source in plan.sources.values():
                 dsn = os.environ.get(source.dsn_env)
                 try:

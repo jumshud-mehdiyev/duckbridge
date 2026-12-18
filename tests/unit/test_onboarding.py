@@ -2,6 +2,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -34,20 +35,21 @@ def test_limited_resources_refuse_setup_before_writes():
 
 def test_scoped_secret_requires_private_regular_file(tmp_path: Path, monkeypatch):
     monkeypatch.delenv(SECRET_ENV, raising=False)
+    plan = SimpleNamespace(sources={"test": SimpleNamespace(dsn_env=SECRET_ENV)})
     file = tmp_path / SECRET_FILE
     file.write_text(json.dumps({SECRET_ENV: "synthetic-credential"}))
     file.chmod(0o644)
     with pytest.raises(RunError, match="private file"):
-        with scoped_secret(tmp_path / "duckbridge.yaml"):
+        with scoped_secret(tmp_path / "duckbridge.yaml", plan):
             pytest.fail("Public file was accepted")
     file.chmod(0o600)
-    with scoped_secret(tmp_path / "duckbridge.yaml"):
+    with scoped_secret(tmp_path / "duckbridge.yaml", plan):
         assert os.environ[SECRET_ENV] == "synthetic-credential"
     assert SECRET_ENV not in os.environ
     file.unlink()
     file.symlink_to(tmp_path / "other")
     with pytest.raises(RunError, match="safely open"):
-        with scoped_secret(tmp_path / "duckbridge.yaml"):
+        with scoped_secret(tmp_path / "duckbridge.yaml", plan):
             pytest.fail("Symlink was accepted")
 
 

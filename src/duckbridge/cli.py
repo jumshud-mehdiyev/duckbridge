@@ -103,7 +103,7 @@ def main(argv: list[str] | None = None) -> int:
                     flush=True,
                 )
 
-            with scoped_secret(args.config):
+            with scoped_secret(args.config, plan):
                 emit(
                     status="succeeded",
                     run_id=run(plan, progress=progress if args.progress else None),

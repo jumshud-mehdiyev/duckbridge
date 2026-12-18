@@ -10,6 +10,7 @@ import sys
 import time
 from pathlib import Path
 
+import psycopg
 from psycopg.conninfo import conninfo_to_dict, make_conninfo
 
 root = Path(sys.argv[1])
@@ -127,6 +128,41 @@ execute(
 assert not (injected / ".duckbridge-secrets.json").exists()
 assert "dsn_env: SOURCE_DSN" in (injected / "duckbridge.yaml").read_text()
 assert execute("--config", str(injected / "duckbridge.yaml"), "run")["status"] == "succeeded"
+
+
+admin = make_conninfo(dsn, user="postgres", password=os.environ["DUCKBRIDGE_ADMIN_PASSWORD"])
+with psycopg.connect(admin, autocommit=True) as pg:
+    pg.execute("CREATE TABLE synthetic.unsupported_demo (id bigint PRIMARY KEY, marker uuid)")
+    pg.execute("GRANT SELECT ON synthetic.unsupported_demo TO duckbridge_reader")
+unsupported = execute(
+    "discover",
+    "--dsn-env",
+    "SOURCE_DSN",
+    "--table",
+    "synthetic",
+    "unsupported_demo",
+    "--dry-run",
+    expected=3,
+)
+assert "Unsupported column types" in unsupported["diagnostic"]
+advanced = root / "advanced"
+execute(
+    "setup",
+    "--yes",
+    "--advanced",
+    "--metadata-init",
+    "--dsn-env",
+    "SOURCE_DSN",
+    "--workspace",
+    str(advanced),
+    "--table",
+    "synthetic",
+    "orders",
+    env={**environment, "DUCKBRIDGE_METADATA_DSN": admin},
+)
+with psycopg.connect(admin) as pg:
+    result = pg.execute("SELECT to_regclass('duckbridge_meta.revision')").fetchone()
+    assert result is not None and result[0] is not None
 
 
 def interactive():
