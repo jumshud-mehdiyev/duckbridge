@@ -20,7 +20,11 @@ if (( ! rollback )); then
         echo 'Install Python 3.12 with venv/ensurepip through your OS administrator, then supply --python' >&2; exit 2;
     }
     "$python" -I - <<'PY'
-import os, sys, ensurepip, venv
+import os, sys
+try:
+    import ensurepip, venv
+except ImportError:
+    sys.exit("Python 3.12 requires venv and ensurepip. Ask your OS administrator to prepare them.")
 assert sys.version_info[:2]==(3,12), "Supply a prepared Python 3.12 with --python"
 libc=os.confstr("CS_GNU_LIBC_VERSION")
 assert libc and libc.startswith("glibc ") and tuple(map(int,libc.split()[1].split("."))) >= (2,28), "glibc 2.28 or newer required"

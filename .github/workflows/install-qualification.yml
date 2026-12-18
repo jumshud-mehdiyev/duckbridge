@@ -155,11 +155,12 @@ jobs:
               assert con.execute("SELECT count(*) FROM ops.publication_receipts").fetchone() == (2,)
           PY
           cd "$GITHUB_WORKSPACE"
-          sudo install -d -m 0755 /opt/duckbridge-install-qa
-          sudo cp -r "$bundle" /opt/duckbridge-install-qa/bundle
-          sudo unshare --net bash /opt/duckbridge-install-qa/bundle/install.sh --system --yes \
-            --create-service-account --python "$(command -v python3.12)" --prefix /opt/duckbridge-install-qa/runtime
-          sudo runuser -u duckbridge -- /opt/duckbridge-install-qa/runtime/current/bin/duckbridge doctor
+          sudo install -d -m 0755 /var/lib/duckbridge-install-qa
+          sudo cp -r "$bundle" /var/lib/duckbridge-install-qa/bundle
+          sudo chmod -R go-w /var/lib/duckbridge-install-qa/bundle
+          sudo unshare --net bash /var/lib/duckbridge-install-qa/bundle/install.sh --system --yes \
+            --create-service-account --python "$(command -v python3.12)" --prefix /var/lib/duckbridge-install-qa/runtime
+          sudo runuser -u duckbridge -- /var/lib/duckbridge-install-qa/runtime/current/bin/duckbridge doctor
           test "$(sudo stat -c %a /var/lib/duckbridge)" = 700
           bash "$bundle/uninstall.sh" --yes --prefix "$prefix"
           test ! -L "$prefix/current"
