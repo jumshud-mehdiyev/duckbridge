@@ -160,7 +160,8 @@ jobs:
           sudo chmod -R go-w /var/lib/duckbridge-install-qa/bundle
           sudo unshare --net bash /var/lib/duckbridge-install-qa/bundle/install.sh --system --yes \
             --create-service-account --python "$(command -v python3.12)" --prefix /var/lib/duckbridge-install-qa/runtime
-          sudo runuser -u duckbridge -- /var/lib/duckbridge-install-qa/runtime/current/bin/duckbridge doctor
+          sudo runuser -u duckbridge -- env -i HOME=/var/lib/duckbridge PATH=/usr/bin:/bin \
+            /var/lib/duckbridge-install-qa/runtime/current/bin/duckbridge doctor
           test "$(sudo stat -c %a /var/lib/duckbridge)" = 700
           bash "$bundle/uninstall.sh" --yes --prefix "$prefix"
           test ! -L "$prefix/current"
