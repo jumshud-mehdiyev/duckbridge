@@ -1,0 +1,9 @@
+# Optional file-based logging. Configure log ownership for the runtime account.
+/var/log/duckbridge/batch.log {
+    daily
+    rotate 7
+    compress
+    missingok
+    notifempty
+    nocreate
+}

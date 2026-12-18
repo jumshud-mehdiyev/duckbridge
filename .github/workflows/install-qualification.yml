@@ -1,0 +1,111 @@
+name: Linux installation qualification
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'packaging/linux/**'
+      - 'src/duckbridge/**'
+      - 'tests/installation_smoke.py'
+      - '.github/workflows/install-qualification.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  ubuntu-offline:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.12'
+      - run: python -m pip install '.[test]'
+      - name: Build local-use bundle
+        run: |
+          set -o pipefail
+          started=$SECONDS
+          work="$RUNNER_TEMP/duckbridge-install-qa"
+          mkdir -p "$work/evidence"
+          bash packaging/linux/build.sh --local-use "$work"
+          (
+            cd "$work"
+            sha256sum -c *.tar.gz.sha256
+            tar -xzf *.tar.gz
+          )
+          printf '{"archive_bytes":%s,"bundle_build_seconds":%s}\n' \
+            "$(stat -c %s "$work"/*.tar.gz)" "$((SECONDS-started))" > "$work/evidence/archive.jsonl"
+      - name: Verify offline install, upgrade and rollback
+        run: |
+          set -o pipefail
+          work="$RUNNER_TEMP/duckbridge-install-qa"
+          bundle="$work/duckbridge-0.2.0-linux-amd64"
+          previous="$work/released"
+          cp -r "$bundle" "$previous"
+          git worktree add --detach "$work/source" v0.2.0
+          rm "$previous"/wheelhouse/duckbridge_etl-*.whl
+          python -m build --wheel --outdir "$previous/wheelhouse" "$work/source"
+          (cd "$previous" && find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS)
+          prefix="$work/user-install"
+          install_offline() {
+            sudo unshare --net -- runuser -u "$(id -un)" -- bash "$1/install.sh" \
+              --yes --python "$(command -v python3.12)" --prefix "$prefix" "${@:2}"
+          }
+          install_offline "$previous"
+          before=$(readlink "$prefix/current")
+          started=$(date +%s.%N)
+          install_offline "$bundle"
+          finished=$(date +%s.%N)
+          latest=$(readlink "$prefix/current")
+          [[ "$before" != "$latest" ]]
+          install_offline "$bundle"
+          [[ "$(readlink "$prefix/current")" == "$latest" ]]
+          install_offline "$bundle" --rollback
+          [[ "$(readlink "$prefix/current")" == "$before" ]]
+          install_offline "$bundle"
+          [[ "$(readlink "$prefix/current")" == "$latest" ]]
+          other="$work/bare-install"
+          sudo unshare --net -- runuser -u "$(id -un)" -- bash "$bundle/install.sh" \
+            --yes --python "$(command -v python3.12)" --prefix "$other"
+          awk -v start="$started" -v stop="$finished" 'BEGIN {printf "{\"offline_install_seconds\":%.3f}\n",stop-start}' \
+            > "$work/evidence/install.jsonl"
+      - name: Exercise synthetic onboarding and service
+        env:
+          COMPOSE_PROJECT_NAME: duckbridge-install-qa
+        run: |
+          set -o pipefail
+          work="$RUNNER_TEMP/duckbridge-install-qa"
+          bundle="$work/duckbridge-0.2.0-linux-amd64"
+          prefix="$work/user-install"
+          export PATH="$prefix/current/bin:$PATH"
+          unit=duckbridge-install-qa.service
+          trap 'sudo systemctl stop "$unit" || true; sudo rm -f "/run/systemd/system/$unit"; sudo systemctl daemon-reload; docker compose down -v' EXIT
+          export DUCKBRIDGE_ADMIN_PASSWORD=$(python -c 'import secrets; print(secrets.token_hex(24))')
+          export DUCKBRIDGE_READER_PASSWORD=$(python -c 'import secrets; print(secrets.token_hex(24))')
+          echo "::add-mask::$DUCKBRIDGE_ADMIN_PASSWORD"
+          echo "::add-mask::$DUCKBRIDGE_READER_PASSWORD"
+          source examples/synthetic/local-env.sh
+          python tests/installation_smoke.py "$work" | tee "$work/evidence/setup.jsonl"
+          duckbridge --config "$work/workspace/duckbridge.yaml" schedule --system-user "$(id -un)" |
+            python -c 'import json, sys; print(json.load(sys.stdin)["files"]["duckbridge.service"], end="")' |
+            sudo tee "/run/systemd/system/$unit" >/dev/null
+          sudo systemctl daemon-reload
+          sudo systemctl start "$unit"
+          [[ "$(sudo systemctl show -p Result --value "$unit")" == success ]]
+          sudo unshare --net bash "$bundle/install.sh" --system --yes \
+            --python "$(command -v python3.12)" --prefix "$work/system-install"
+          test -x "$work/system-install/current/bin/duckbridge"
+          bash "$bundle/uninstall.sh" --yes --prefix "$prefix"
+          test ! -L "$prefix/current"
+          test -s "$work/workspace/state/analytics.duckdb"
+          test -s "$work/workspace/.duckbridge-secrets.json"
+          printf '{"systemd_service":"passed","system_install":"passed","uninstall_preserved_data":true}\n' \
+            > "$work/evidence/lifecycle.jsonl"
+      - if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: installation-evidence
+          path: ${{ runner.temp }}/duckbridge-install-qa/evidence/
