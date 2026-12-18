@@ -67,10 +67,27 @@ jobs:
           [[ "$(readlink "$prefix/current")" == "$before" ]]
           install_offline "$bundle"
           [[ "$(readlink "$prefix/current")" == "$latest" ]]
+          bad="$work/damaged"
+          cp -r "$bundle" "$bad"
+          app=$(find "$bad/wheelhouse" -name 'duckbridge_etl-*.whl' -print -quit)
+          printf 'Synthetic invalid wheel for failure testing\n' > "$app"
+          if install_offline "$bad"; then
+            echo 'Unexpected acceptance of modified archive'
+            exit 1
+          fi
+          (cd "$bad" && find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS)
+          if install_offline "$bad"; then
+            echo 'Unexpected acceptance of invalid wheel'
+            exit 1
+          fi
+          [[ "$(readlink "$prefix/current")" == "$latest" ]]
+          [[ -z "$(find "$prefix/releases" -name .duckbridge-building -print -quit)" ]]
           other="$work/bare-install"
+          bare_started=$(date +%s.%N)
           sudo unshare --net -- runuser -u "$(id -un)" -- bash "$bundle/install.sh" \
             --yes --python "$(command -v python3.12)" --prefix "$other"
-          awk -v start="$started" -v stop="$finished" 'BEGIN {printf "{\"offline_install_seconds\":%.3f}\n",stop-start}' \
+          bare_finished=$(date +%s.%N)
+          awk -v bare_start="$bare_started" -v bare_stop="$bare_finished" -v start="$started" -v stop="$finished" 'BEGIN {printf "{\"offline_upgrade_seconds\":%.3f,\"offline_clean_install_seconds\":%.3f}\n",stop-start,bare_stop-bare_start}' \
             > "$work/evidence/install.jsonl"
       - name: Exercise synthetic onboarding and service
         env:
@@ -82,7 +99,7 @@ jobs:
           prefix="$work/user-install"
           export PATH="$prefix/current/bin:$PATH"
           unit=duckbridge-install-qa.service
-          trap 'sudo systemctl stop "$unit" || true; sudo rm -f "/run/systemd/system/$unit"; sudo systemctl daemon-reload; docker compose down -v' EXIT
+          trap 'sudo systemctl stop duckbridge-install-qa.timer || true; sudo rm -f /run/systemd/system/duckbridge-install-qa.timer; sudo systemctl stop "$unit" || true; sudo rm -f "/run/systemd/system/$unit"; sudo systemctl daemon-reload; docker compose down -v' EXIT
           export DUCKBRIDGE_ADMIN_PASSWORD=$(python -c 'import secrets; print(secrets.token_hex(24))')
           export DUCKBRIDGE_READER_PASSWORD=$(python -c 'import secrets; print(secrets.token_hex(24))')
           echo "::add-mask::$DUCKBRIDGE_ADMIN_PASSWORD"
@@ -95,6 +112,40 @@ jobs:
           sudo systemctl daemon-reload
           sudo systemctl start "$unit"
           [[ "$(sudo systemctl show -p Result --value "$unit")" == success ]]
+          sed -e 's/^OnCalendar=.*/OnActiveSec=1s/' -e '/^OnActiveSec=/a AccuracySec=100ms' "$work/workspace/duckbridge.timer" |
+            sudo tee /run/systemd/system/duckbridge-install-qa.timer >/dev/null
+          sudo systemctl daemon-reload
+          sudo systemctl start duckbridge-install-qa.timer
+          verified=false
+          for _ in $(seq 1 50); do
+            if "$prefix/current/bin/python" - "$work/workspace/state/analytics.duckdb" <<'PY'
+          import duckdb, sys
+          try:
+              with duckdb.connect(sys.argv[1], read_only=True) as con:
+                  sys.exit(con.execute("SELECT count(*) FROM ops.runs WHERE status='succeeded'").fetchone()[0] < 3)
+          except duckdb.IOException:
+              sys.exit(1)
+          PY
+            then
+              verified=true
+              break
+            fi
+            sleep 0.2
+          done
+          [[ "$verified" == true ]]
+          cd "$work"
+          tar -xf "$work/duckbridge-0.2.0-linux-amd64.tar.gz" -O --             duckbridge-0.2.0-linux-amd64/templates/example.yaml >/dev/null
+          cp -r "$bundle/templates" "$work/legacy-config"
+          legacy="$work/legacy-config/example.yaml"
+          "$prefix/previous/bin/duckbridge" --config "$legacy" run
+          "$prefix/current/bin/duckbridge" --config "$legacy" run
+          "$prefix/current/bin/python" - "$work/legacy-config/state/analytics.duckdb" <<'PY'
+          import duckdb, sys
+          with duckdb.connect(sys.argv[1], read_only=True) as con:
+              assert con.execute("SELECT count(*) FROM gold.customer_sales").fetchone() == (12,)
+              assert con.execute("SELECT count(*) FROM ops.publication_receipts").fetchone() == (2,)
+          PY
+          cd "$GITHUB_WORKSPACE"
           sudo unshare --net bash "$bundle/install.sh" --system --yes \
             --python "$(command -v python3.12)" --prefix "$work/system-install"
           test -x "$work/system-install/current/bin/duckbridge"
@@ -102,8 +153,39 @@ jobs:
           test ! -L "$prefix/current"
           test -s "$work/workspace/state/analytics.duckdb"
           test -s "$work/workspace/.duckbridge-secrets.json"
-          printf '{"systemd_service":"passed","system_install":"passed","uninstall_preserved_data":true}\n' \
+          printf '{"systemd_service":"passed","systemd_timer":"passed","system_install":"passed","uninstall_preserved_data":true,"legacy_workspace_reused":true,"damaged_bundle_preserved_current":true}\n' \
             > "$work/evidence/lifecycle.jsonl"
+      - name: Compare one million physical facts to the release
+        env:
+          COMPOSE_PROJECT_NAME: duckbridge-install-perf
+        run: |
+          set -o pipefail
+          work="$RUNNER_TEMP/duckbridge-install-qa"
+          mkdir "$work/performance"
+          export DUCKBRIDGE_ADMIN_PASSWORD=$(python -c 'import secrets; print(secrets.token_hex(24))')
+          export DUCKBRIDGE_READER_PASSWORD=$(python -c 'import secrets; print(secrets.token_hex(24))')
+          echo "::add-mask::$DUCKBRIDGE_ADMIN_PASSWORD"
+          echo "::add-mask::$DUCKBRIDGE_READER_PASSWORD"
+          trap 'docker compose down -v' EXIT
+          source examples/synthetic/local-env.sh
+          python examples/benchmark/large_scale/benchmark.py --millions 1 --full-only \
+            --engines psycopg --threads 2 --memory 1024 --spill 1024 --repetitions 3 \
+            --query-repetitions 1 --baseline-source "$work/source/src" --scratch "$work/performance" \
+            --postgres-container "$(docker compose ps -q postgres)" \
+            | tee "$work/evidence/performance.jsonl"
+      - name: Probe the archive on prepared UBI 8
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          work="$RUNNER_TEMP/duckbridge-install-qa"
+          image=registry.access.redhat.com/ubi8/python-312:latest
+          result=failed
+          if timeout 180 docker pull "$image" && timeout 120 docker run --rm --network none \
+            --mount "type=bind,src=$work/duckbridge-0.2.0-linux-amd64,dst=/bundle,readonly" \
+            "$image" bash -ec 'bash /bundle/install.sh --prefix /tmp/duckbridge --yes; /tmp/duckbridge/current/bin/duckbridge doctor'; then
+            result=passed
+          fi
+          printf '{"profile":"prepared UBI 8","install":"%s"}\n' "$result" | tee "$work/evidence/ubi8.jsonl"
       - if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:

@@ -111,6 +111,24 @@ execute(
 )
 
 
+injected = root / "injected"
+execute(
+    "setup",
+    "--yes",
+    "--dsn-env",
+    "SOURCE_DSN",
+    "--environment-only",
+    "--workspace",
+    str(injected),
+    "--table",
+    "synthetic",
+    "orders",
+)
+assert not (injected / ".duckbridge-secrets.json").exists()
+assert "dsn_env: SOURCE_DSN" in (injected / "duckbridge.yaml").read_text()
+assert execute("--config", str(injected / "duckbridge.yaml"), "run")["status"] == "succeeded"
+
+
 def interactive():
     fields = conninfo_to_dict(dsn)
     interactive_workspace = root / "interactive"
@@ -120,20 +138,22 @@ def interactive():
             "duckbridge",
             "duckbridge",
             "setup",
-            "--workspace",
-            str(interactive_workspace),
             "--sslmode",
             "disable",
-            "--table",
+            "--schema",
             "synthetic",
-            "orders",
         )
+    table_number = next(
+        i for i, row in enumerate(inventory["tables"], 1) if row["table"] == "orders"
+    )
     prompts = [
+        ("New workspace directory", str(interactive_workspace)),
         ("PostgreSQL host", fields["host"]),
         ("PostgreSQL port", fields["port"]),
         ("Database [", fields["dbname"]),
         ("Read-only PostgreSQL user", fields["user"]),
         ("Password (hidden)", fields["password"]),
+        ("Table numbers", str(table_number)),
         ("Create this workspace", "y"),
     ]
     received = b""
@@ -166,8 +186,8 @@ print(
         {
             "first_raw_after_install_seconds": first_raw_seconds,
             "automated_checks": calls,
-            "interactive_inputs_with_workspace_and_table_supplied": inputs,
-            "basic_end_user_commands_after_extracting_archive": 3,
+            "interactive_inputs": inputs,
+            "documented_commands_through_first_extraction": 7,
             "run_id_is_uuid": bool(re.fullmatch(r"[a-f0-9]{32}", published["run_id"])),
         }
     )

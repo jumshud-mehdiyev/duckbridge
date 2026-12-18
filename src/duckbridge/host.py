@@ -68,7 +68,13 @@ def inspect_host(destination: Path) -> dict[str, Any]:
         if ancestor.is_relative_to(mountpoint) and len(mountpoint.parts) > depth:
             filesystem, depth = properties.split()[0], len(mountpoint.parts)
     free = shutil.disk_usage(ancestor).free // MIB
+    try:
+        distro = platform.freedesktop_os_release()
+    except OSError:
+        distro = {}
     return {
+        "distribution": distro.get("ID"),
+        "distribution_version": distro.get("VERSION_ID"),
         "system": platform.system(),
         "architecture": platform.machine(),
         "python": platform.python_version(),

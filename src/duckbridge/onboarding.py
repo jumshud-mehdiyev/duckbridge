@@ -215,16 +215,32 @@ def setup(args: argparse.Namespace) -> dict[str, Any]:
     workspace = workspace.absolute()
     if workspace.exists() or workspace.is_symlink():
         raise RunError("Workspace directory already exists. Choose a new directory.")
+    if args.environment_only and not args.dsn_env:
+        raise RunError("--environment-only requires --dsn-env NAME")
+    if interactive and args.advanced:
+        if not args.metadata_init and os.environ.get("DUCKBRIDGE_METADATA_DSN"):
+            args.metadata_init = (
+                input("Include configured metadata migration? [y/N]: ").lower() == "y"
+            )
+        if not args.probe_fdw and os.environ.get("DUCKBRIDGE_FDW_DSN"):
+            args.probe_fdw = input("Check the configured Gold FDW endpoint? [y/N]: ").lower() == "y"
     if args.metadata_init and not args.advanced:
         raise RunError("Metadata initialization requires --advanced and explicit confirmation")
     dsn = source_dsn(args)
     found = discover(dsn, args.schema, None)
     tables = select_tables(found["tables"], args.table, interactive=interactive)
     host = inspect_host(workspace)
+    if host["filesystem"] in {"nfs", "nfs4", "cifs", "smb3"}:
+        raise RunError("Choose a local volume for the DuckDB workspace")
     if (host["system"], host["architecture"]) != ("Linux", "x86_64"):
         raise RunError("The prepared installer supports Linux amd64")
     resources = guarded_resources(host, args, tables)
-    config = config_for(tables, resources, SECRET_ENV, supported_only=args.supported_columns_only)
+    config = config_for(
+        tables,
+        resources,
+        args.dsn_env if args.environment_only else SECRET_ENV,
+        supported_only=args.supported_columns_only,
+    )
     compile_config(Config.model_validate(config), workspace, "setup")
     schedule = args.schedule
     if interactive and args.advanced and schedule is None:
@@ -240,6 +256,7 @@ def setup(args: argparse.Namespace) -> dict[str, Any]:
         "strategy": "standard psycopg full refresh",
         "host": host,
         "metadata_migration_requested": args.metadata_init,
+        "credential_storage": "environment" if args.environment_only else "private_local_file",
         "schedule_template": schedule,
         "fdw": fdw_status() if args.advanced and args.probe_fdw else "manual qualification",
     }
@@ -255,7 +272,8 @@ def setup(args: argparse.Namespace) -> dict[str, Any]:
     workspace.mkdir(mode=0o700)
     try:
         write_new(workspace / "duckbridge.yaml", yaml.safe_dump(config, sort_keys=False))
-        write_new(workspace / SECRET_FILE, json.dumps({SECRET_ENV: dsn}) + "\n")
+        if not args.environment_only:
+            write_new(workspace / SECRET_FILE, json.dumps({SECRET_ENV: dsn}) + "\n")
         plan = compile_config(Config.model_validate(config), workspace, "setup")
         with writer(plan) as db:
             initialize(db)
@@ -327,6 +345,8 @@ def doctor(config: Path | None, plan: Plan | None, *, probe_fdw: bool) -> dict[s
         "status": "checked",
         "host": inspect_host(plan.path if plan else account_root()),
         "installed_version": installed,
+        "executable": shutil.which("duckbridge"),
+        "default_workspace_exists": (account_root() / "workspace/duckbridge.yaml").is_file(),
         "duckdb": duckdb.__version__,
         "sources": [],
         "native_scanner": "not_configured",
@@ -365,8 +385,8 @@ def doctor(config: Path | None, plan: Plan | None, *, probe_fdw: bool) -> dict[s
             try:
                 fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
                 with os.fdopen(fd, "rb") as stream:
-                    info = os.fstat(stream.fileno())
-                    if not stat.S_ISREG(info.st_mode) or info.st_size > 128 * 2**20:
+                    file_info = os.fstat(stream.fileno())
+                    if not stat.S_ISREG(file_info.st_mode) or file_info.st_size > 128 * 2**20:
                         raise OSError("not a bounded regular artifact")
                     match = hashlib.file_digest(stream, "sha256").hexdigest()
                 info["native_scanner"] = (
@@ -442,6 +462,7 @@ def add_operator_commands(commands: argparse._SubParsersAction, positive) -> Non
     discovery.add_argument("--output", type=Path)
     setup_parser.add_argument("--workspace", type=Path)
     setup_parser.add_argument("--advanced", action="store_true")
+    setup_parser.add_argument("--environment-only", action="store_true")
     setup_parser.add_argument("--metadata-init", action="store_true")
     setup_parser.add_argument("--probe-fdw", action="store_true")
     setup_parser.add_argument("--schedule", choices=("systemd", "cron"))

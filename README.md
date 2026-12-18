@@ -36,6 +36,8 @@ flowchart LR
 
 ## Synthetic quickstart
 
+For a prepared Linux bundle and guided setup, see the [offline installation guide](docs/INSTALL_ARCHIVE.md).
+
 Use a clean checkout, Bash, Python 3.12, and Docker with Compose v2. Docker is used for the synthetic source. Run these commands from the checkout root. The distribution is named `duckbridge-etl`. The Python import is `duckbridge`, and the CLI commands are `duckbridge` and `duckbridge-worker`. Build and install the wheel from the source checkout.
 
 ```bash
