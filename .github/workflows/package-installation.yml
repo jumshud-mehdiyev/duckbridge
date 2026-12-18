@@ -3,6 +3,7 @@ on:
   workflow_dispatch:
   pull_request:
     paths:
+      - 'pyproject.toml'
       - 'packaging/linux/**'
       - 'docs/BINARY_DISTRIBUTION.md'
       - '.github/workflows/package-installation.yml'
