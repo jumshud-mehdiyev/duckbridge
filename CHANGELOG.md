@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.0 source prerelease
+
+- Publish validated full-refresh tables by transactional rename, reusing their DuckDB blocks. Publication still commits data, checkpoints and receipts together.
+- Run the native ATTACH exact count in PostgreSQL within the verified extraction snapshot. Preserve private scratch and the sealed writer.
+- Qualify 10M, 30M and 50M physical PostgreSQL tiers with exact PostgreSQL, DuckDB and FDW parity. At 50M, median ETL fell from 410.04 s to 250.12 s and median publication from 152.46 s to 12.38 s. Sampled peak spill fell from 20.33 GiB to zero. [Paired results](examples/benchmark/large_scale/performance-qualification.md)
+
+Upgrading from v0.1.1 keeps YAML v1 and native catalog v5 with PostgreSQL migrations 001–004. Pause scheduling, reconcile unfinished requests and back up matched state before installing the new wheel. [Upgrade and rollback instructions](docs/INSTALL.md#upgrade-from-a-pre-release-checkout)
+
 ## 0.1.1 source prerelease
 
 - Bind change checkpoints to a logical source UUID. Native catalog v5 preserves older checkpoints and requires an explicit rebuild before they advance.

@@ -104,3 +104,7 @@ At 50M, the two-level exact preaggregation took 7.23 s compared with 7.39 s for 
 ## Regression verification
 
 The tested implementation passed the complete synthetic suite across the regular verification and dedicated Gold jobs. There were 40 unit tests, 60 core integration tests, and seven FDW/PgBouncer tests. The seven serving tests skipped in the core job passed in their dedicated fixture. The pipeline also passed lint, formatting, type checks, dependency checks, wheel build, installed-wheel smoke tests and the clean synthetic quickstart. Direct view continuity and rollback of candidates and receipts have explicit promotion coverage. The existing suite covers interrupted execution, checkpoint consistency, verified-source extraction, schema contracts and external-access isolation. [Regression CI](https://github.com/jumshud-mehdiyev/duckbridge/actions/runs/49814259167)
+
+## Reproduce the README charts
+
+Run `python examples/benchmark/large_scale/plot-release.py` from the checkout with Matplotlib 3.10.8 installed in a separate visualization environment. The script loads the retained paired JSONL and writes both PNGs to `docs/images/`. Matplotlib is a chart-generation tool outside the DuckBridge package.

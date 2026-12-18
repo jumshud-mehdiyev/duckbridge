@@ -1,6 +1,6 @@
 # Installation, compatibility, and upgrades
 
-Build and install from a reviewed checkout using the [synthetic quickstart](../README.md#synthetic-quickstart). Install the explicit wheel path into a clean Python 3.12 environment. Install the built `duckbridge_etl-0.1.1-py3-none-any.whl` from the checkout. The distribution name is `duckbridge-etl`, the import namespace is `duckbridge`, and both CLI names remain stable. For an earlier local candidate installed under the old distribution name, use a fresh virtual environment to avoid both distributions owning the same import and console scripts. The current installation path is a build from a reviewed checkout.
+Follow the [synthetic quickstart](../README.md#synthetic-quickstart) to build the source checkout and install `duckbridge_etl-0.2.0-py3-none-any.whl` into a clean Python 3.12 environment. The distribution is `duckbridge-etl`, the import is `duckbridge`, and the CLI commands are `duckbridge` and `duckbridge-worker`.
 
 | Component | Qualified version or scope |
 | --- | --- |
@@ -16,6 +16,8 @@ Build and install from a reviewed checkout using the [synthetic quickstart](../R
 Other versions, OS/architectures and shared or network filesystems require separate qualification. Native and FDW artifacts are deployed separately. See [native build instructions](ARCHITECTURE.md) and [FDW installation](SERVING.md).
 
 ## Upgrade from a pre-release checkout
+
+The v0.1.1 to v0.2.0 upgrade uses the same YAML version, native catalog and PostgreSQL migration set. The optimized full refresh applies the existing publication contract.
 
 1. Stop triggers and workers. Drain or reconcile unfinished requests and coordinate read transactions before taking the workspace lock.
 2. Back up the checkpointed, closed native file and PostgreSQL metadata together. Record workspace UUID, current publication IDs, receipts and catalog versions. Test restores in an isolated location.
