@@ -111,8 +111,6 @@ if [[ "$(readlink "$prefix/current" 2>/dev/null || true)" != "$target" ]]; then
     atomic_link "$target" current
 fi
 printf 'Installed %s/bin/duckbridge\n' "$prefix/current"
-flock -u 9
-exec 9>&-
 if (( provision )); then
     service_home=/var/lib/duckbridge
     if ! getent passwd duckbridge >/dev/null; then
@@ -130,6 +128,8 @@ if (( provision )); then
         echo 'Dedicated service home must be private, owned by duckbridge and a real directory' >&2; exit 2;
     }
 fi
+flock -u 9
+exec 9>&-
 launcher="$prefix/current/bin/duckbridge"
 if (( ! confirmed )) && [[ $setup_mode == ask ]] && { [[ $mode == user ]] || (( provision )); }; then
     options=(--first-run)

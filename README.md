@@ -38,7 +38,7 @@ flowchart LR
 
 Download the application-only install candidate and its SHA-256 from a trusted source. Verify the digest before extracting the archive. A prepared host needs Python 3.12 with venv and ensurepip. The installer fetches hash-pinned wheels directly from PyPI, then can launch guided setup and offer a first extraction. Build a private offline bundle on a connected machine for air-gapped use. [Installation and troubleshooting](docs/INSTALL_ARCHIVE.md) · [Packaging workflow](https://github.com/jumshud-mehdiyev/duckbridge/actions/workflows/package-installation.yml)
 
-## Synthetic source-checkout quickstart
+## Synthetic quickstart
 
 Use a clean checkout, Bash, Python 3.12, and Docker with Compose v2. Docker is used for the synthetic source. Run these commands from the checkout root. The distribution is named `duckbridge-etl`. The Python import is `duckbridge`, and the CLI commands are `duckbridge` and `duckbridge-worker`. Build and install the wheel from the source checkout.
 

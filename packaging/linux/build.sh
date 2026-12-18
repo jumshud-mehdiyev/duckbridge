@@ -48,7 +48,7 @@ from zipfile import ZipFile
 bundle=Path(sys.argv[1])
 expected={}
 for pin in (bundle/"runtime-lock.txt").read_text().splitlines():
-    name, version=pin.split("==")
+    name, version=pin.split()[0].split("==")
     expected[name.lower().replace("_","-")]=version
 sbom=json.loads((bundle/"python-runtime.cdx.json").read_text())
 assert expected=={r["name"].lower().replace("_","-"):r["version"] for r in sbom["components"]}
