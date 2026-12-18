@@ -1,6 +1,6 @@
 # Release and qualification status
 
-DuckBridge v0.2.0 is a source prerelease. Build the wheel from a reviewed source checkout. See [GitHub Releases](https://github.com/jumshud-mehdiyev/duckbridge/releases) for available tags, the [changelog](../CHANGELOG.md) for release changes, and the [installation guide](INSTALL.md) for migration and rollback.
+DuckBridge v0.3.0 is a prerelease candidate for independent operator acceptance. Install from the application-only archive with hash-pinned upstream dependencies. The full offline dependency bundle remains private. See the [installation and rollback guide](INSTALL_ARCHIVE.md) and [acceptance test](USER_ACCEPTANCE.md).
 
 | Classification | Capability |
 | --- | --- |
@@ -11,6 +11,5 @@ DuckBridge v0.2.0 is a source prerelease. Build the wheel from a reviewed source
 
 Controlled cold caches, physical ENOSPC, network filesystems, HA and managed deployments remain unqualified. See the [qualification report](QUALIFICATION.md), [licensing review](LICENSING.md) and [production adoption guide](../PRODUCTION_ADOPTION.md).
 
-For the v0.2.0 announcement, link the source prerelease and synthetic quickstart once the release is available. Keep deployment claims within the tested profile.
 
 Paired ATTACH trials qualified 10M, 30M and 50M physical PostgreSQL facts on standard GitHub Actions runners. Each scale used three trials per implementation and exact PostgreSQL, DuckDB and local FDW comparisons. Admission declined 100M. The physical scale result does not qualify production capacity, availability or recovery. [Paired qualification evidence](../examples/benchmark/large_scale/performance-qualification.md)

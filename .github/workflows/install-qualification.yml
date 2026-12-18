@@ -38,16 +38,24 @@ jobs:
           )
           printf '{"archive_bytes":%s,"bundle_build_seconds":%s}\n' \
             "$(stat -c %s "$work"/*.tar.gz)" "$((SECONDS-started))" > "$work/evidence/archive.jsonl"
+      - name: Build and check online candidate
+        run: |
+          work="$RUNNER_TEMP/duckbridge-install-qa"
+          bash packaging/linux/build.sh --upstream-wheels "$work/online"
+          cd "$work/online"
+          sha256sum -c *.sha256
+          tar -xzf *.tar.gz
       - name: Verify offline install, upgrade and rollback
         run: |
           set -o pipefail
           work="$RUNNER_TEMP/duckbridge-install-qa"
-          bundle="$work/duckbridge-0.2.0-linux-amd64"
+          bundle="$work/duckbridge-0.3.0-linux-amd64"
           previous="$work/released"
           cp -r "$bundle" "$previous"
           git worktree add --detach "$work/source" v0.2.0
           rm "$previous"/wheelhouse/duckbridge_etl-*.whl
           python -m build --wheel --outdir "$previous/wheelhouse" "$work/source"
+          printf "0.2.0\n" > "$previous/VERSION"
           (cd "$previous" && find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS)
           prefix="$work/user-install"
           install_offline() {
@@ -57,15 +65,15 @@ jobs:
           install_offline "$previous"
           before=$(readlink "$prefix/current")
           started=$(date +%s.%N)
-          install_offline "$bundle"
+          bash "$work/online/duckbridge-0.3.0-linux-amd64/install.sh" --online --yes --prefix "$prefix"
           finished=$(date +%s.%N)
           latest=$(readlink "$prefix/current")
           [[ "$before" != "$latest" ]]
-          install_offline "$bundle"
+          bash "$work/online/duckbridge-0.3.0-linux-amd64/install.sh" --online --yes --prefix "$prefix"
           [[ "$(readlink "$prefix/current")" == "$latest" ]]
           install_offline "$bundle" --rollback
           [[ "$(readlink "$prefix/current")" == "$before" ]]
-          install_offline "$bundle"
+          bash "$work/online/duckbridge-0.3.0-linux-amd64/install.sh" --online --yes --prefix "$prefix"
           [[ "$(readlink "$prefix/current")" == "$latest" ]]
           bad="$work/damaged"
           cp -r "$bundle" "$bad"
@@ -87,7 +95,7 @@ jobs:
           sudo unshare --net -- runuser -u "$(id -un)" -- bash "$bundle/install.sh" \
             --yes --python "$(command -v python3.12)" --prefix "$other"
           bare_finished=$(date +%s.%N)
-          awk -v bare_start="$bare_started" -v bare_stop="$bare_finished" -v start="$started" -v stop="$finished" 'BEGIN {printf "{\"offline_upgrade_seconds\":%.3f,\"offline_clean_install_seconds\":%.3f}\n",stop-start,bare_stop-bare_start}' \
+          awk -v bare_start="$bare_started" -v bare_stop="$bare_finished" -v start="$started" -v stop="$finished" 'BEGIN {printf "{\"online_upgrade_seconds\":%.3f,\"offline_clean_install_seconds\":%.3f}\n",stop-start,bare_stop-bare_start}' \
             > "$work/evidence/install.jsonl"
       - name: Exercise synthetic onboarding and service
         env:
@@ -95,7 +103,7 @@ jobs:
         run: |
           set -o pipefail
           work="$RUNNER_TEMP/duckbridge-install-qa"
-          bundle="$work/duckbridge-0.2.0-linux-amd64"
+          bundle="$work/duckbridge-0.3.0-linux-amd64"
           prefix="$work/user-install"
           export PATH="$prefix/current/bin:$PATH"
           unit=duckbridge-install-qa.service
@@ -143,7 +151,7 @@ jobs:
           done
           [[ "$verified" == true ]]
           cd "$work"
-          tar -xf "$work/duckbridge-0.2.0-linux-amd64.tar.gz" -O --             duckbridge-0.2.0-linux-amd64/templates/example.yaml >/dev/null
+          tar -xf "$work/duckbridge-0.3.0-linux-amd64.tar.gz" -O --             duckbridge-0.3.0-linux-amd64/templates/example.yaml >/dev/null
           cp -r "$bundle/templates" "$work/legacy-config"
           legacy="$work/legacy-config/example.yaml"
           "$prefix/previous/bin/duckbridge" --config "$legacy" run
@@ -195,7 +203,7 @@ jobs:
           image=registry.access.redhat.com/ubi8/python-312@sha256:5ada8a066822186cb42ba6ce4be257e87cc2adfebb57a035af3ef6fbbc12d4eb
           result=failed
           if timeout 180 docker pull "$image" && timeout 120 docker run --rm --network none \
-            --mount "type=bind,src=$work/duckbridge-0.2.0-linux-amd64,dst=/bundle,readonly" \
+            --mount "type=bind,src=$work/duckbridge-0.3.0-linux-amd64,dst=/bundle,readonly" \
             "$image" bash -ec 'bash /bundle/install.sh --prefix /tmp/duckbridge --yes; /tmp/duckbridge/current/bin/duckbridge doctor'; then
             result=passed
           fi

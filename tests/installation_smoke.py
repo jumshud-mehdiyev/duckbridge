@@ -237,11 +237,12 @@ def interactive():
         os.execlp(
             "bash",
             "bash",
-            str(root / "duckbridge-0.2.0-linux-amd64/install.sh"),
+            str(root / "online/duckbridge-0.3.0-linux-amd64/install.sh"),
             "--prefix",
             str(root / "interactive-install"),
             "--python",
             sys.executable,
+            "--online",
             "--setup-sslmode",
             "disable",
         )

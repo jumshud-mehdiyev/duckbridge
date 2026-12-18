@@ -1,6 +1,6 @@
 # Installation, compatibility, and upgrades
 
-Follow the [synthetic quickstart](../README.md#synthetic-quickstart) to build the source checkout and install `duckbridge_etl-0.2.0-py3-none-any.whl` into a clean Python 3.12 environment. The distribution is `duckbridge-etl`, the import is `duckbridge`, and the CLI commands are `duckbridge` and `duckbridge-worker`.
+Follow the [synthetic quickstart](../README.md#synthetic-quickstart) to build the source checkout and install `duckbridge_etl-0.3.0-py3-none-any.whl` into a clean Python 3.12 environment. The distribution is `duckbridge-etl`, the import is `duckbridge`, and the CLI commands are `duckbridge` and `duckbridge-worker`.
 
 | Component | Qualified version or scope |
 | --- | --- |
@@ -74,3 +74,5 @@ The existing writer lock spans native extraction and publication. The worker sta
 ## Prepared offline archive
 
 For an operator-built local-use bundle, follow the [Linux archive installer and setup guide](INSTALL_ARCHIVE.md). It covers offline installation, source discovery, scheduling templates, upgrades, and rollback. Binary redistribution remains subject to the dependency license review.
+
+The v0.2.0 to v0.3.0 upgrade keeps the same catalog and migrations. Pause schedules and back up matched state. Guided incremental YAML can contain `expected_identity`, which the released v0.2.0 CLI cannot parse. Restore compatible configuration along with workspace and catalog state when rolling back.
