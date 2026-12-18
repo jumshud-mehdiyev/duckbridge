@@ -112,8 +112,8 @@ jobs:
             systemctl --user status >/dev/null 2>&1 || [[ -S "$XDG_RUNTIME_DIR/bus" ]] && break
             sleep 0.2
           done
-          export XDG_CONFIG_HOME="$work/qa-config"
-          mkdir -m 0700 "$XDG_CONFIG_HOME"
+          export XDG_CONFIG_HOME="$HOME/.config"
+          mkdir -p -m 0700 "$XDG_CONFIG_HOME"
           python tests/installation_smoke.py "$work" | tee "$work/evidence/setup.jsonl"
           duckbridge --config "$work/workspace/duckbridge.yaml" schedule --system-user "$(id -un)" |
             python -c 'import json, sys; print(json.load(sys.stdin)["files"]["duckbridge.service"], end="")' |

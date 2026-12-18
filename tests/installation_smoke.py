@@ -278,7 +278,12 @@ def interactive():
             position += 1
     os.close(fd)
     _, status = os.waitpid(pid, 0)
-    assert os.waitstatus_to_exitcode(status) == 0
+    assert os.waitstatus_to_exitcode(status) == 0, (
+        position,
+        received.replace(fields["password"].encode(), b"[redacted]").decode(errors="replace")[
+            -2000:
+        ],
+    )
     assert fields["password"].encode() not in received
     assert position == len(prompts)
     assert interactive_workspace.joinpath("duckbridge.yaml").is_file()
