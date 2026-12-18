@@ -1,0 +1,7 @@
+[Unit]
+Description=DuckBridge batch extraction
+[Service]
+Type=oneshot
+NoNewPrivileges=true
+UMask=0077
+ExecStart=/opt/duckbridge/current/bin/duckbridge --config /var/lib/duckbridge/duckbridge.yaml run --progress

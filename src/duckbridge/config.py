@@ -7,6 +7,7 @@ from datetime import datetime
 from graphlib import CycleError, TopologicalSorter
 from pathlib import Path
 from typing import Annotated, Literal
+from uuid import UUID
 
 import duckdb
 import yaml
@@ -90,6 +91,13 @@ class Workspace(StrictModel):
 class Source(StrictModel):
     id: ID
     dsn_env: Annotated[str, StringConstraints(pattern=r"^[A-Z_][A-Z0-9_]*$")]
+    expected_identity: str | None = None
+
+    @field_validator("expected_identity")
+    @classmethod
+    def valid_identity(cls, value: str | None) -> str | None:
+        return str(UUID(value)) if value is not None else None
+
     batch_size: Annotated[int, Field(ge=1, le=100000)] = 1000
     connect_timeout_s: Annotated[int, Field(ge=2, le=120)] = 5
     statement_timeout_s: Seconds = 30

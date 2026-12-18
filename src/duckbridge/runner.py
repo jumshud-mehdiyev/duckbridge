@@ -158,10 +158,15 @@ def native_keys(plan: Plan) -> set[str]:
     }
 
 
-def run(plan: Plan, *, before_commit: Callable[[], None] | None = None) -> str:
+def run(
+    plan: Plan,
+    *,
+    before_commit: Callable[[], None] | None = None,
+    progress: Callable[[str, str, dict], None] | None = None,
+) -> str:
     with writer(plan, native_import=bool(native_keys(plan))) as db:
         initialize(db)
-        return run_locked(db, plan, uuid4().hex, before_commit=before_commit)
+        return run_locked(db, plan, uuid4().hex, before_commit=before_commit, progress=progress)
 
 
 def prepare_attempt(db: duckdb.DuckDBPyConnection, plan: Plan, run_id: str) -> None:

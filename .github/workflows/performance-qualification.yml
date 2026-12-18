@@ -15,7 +15,8 @@ permissions:
 
 concurrency:
   group: performance-qualification-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  # Keep measured trials when documentation or installer fixes update the PR.
+  cancel-in-progress: false
 
 jobs:
   physical:

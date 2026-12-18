@@ -171,7 +171,7 @@ def records(cursor: duckdb.DuckDBPyConnection) -> list[dict]:
     return [dict(zip(names, row, strict=True)) for row in cursor.fetchall()]
 
 
-def history(plan: Plan, limit: int) -> list[dict]:
+def history(plan: Plan, limit: int, *, successful_only: bool = False) -> list[dict]:
     with duckdb.connect(
         str(plan.path), read_only=True, config={"threads": "1", "enable_external_access": "false"}
     ) as db:
@@ -180,9 +180,11 @@ def history(plan: Plan, limit: int) -> list[dict]:
         rows = records(
             db.execute(
                 f"""
-            SELECT * FROM {catalog}.ops.runs ORDER BY started_at DESC, run_id DESC LIMIT ?
+            SELECT * FROM {catalog}.ops.runs
+                WHERE NOT ? OR status='succeeded'
+                ORDER BY started_at DESC, run_id DESC LIMIT ?
             """,
-                [limit],
+                [successful_only, limit],
             )
         )
         version = db.execute(f"SELECT version FROM {catalog}.ops.catalog").fetchone()

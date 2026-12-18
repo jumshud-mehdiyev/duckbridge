@@ -3,6 +3,7 @@
 ## Proposed source release
 
 DuckBridge project-owned source is distributed under Apache-2.0. The standard license text is included in the wheel. Third-party dependencies keep their own terms. Review ownership and notices for any new contribution or artifact bundle.
+See the [exact Linux wheel review](BINARY_DISTRIBUTION.md) for the application-only candidate and the private offline build.
 
 ## Dependency and distribution boundaries
 
