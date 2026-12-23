@@ -3,9 +3,28 @@
 [![CI](https://github.com/jumshud-mehdiyev/duckbridge/actions/workflows/verify.yml/badge.svg?branch=main)](https://github.com/jumshud-mehdiyev/duckbridge/actions/workflows/verify.yml)
 [![Apache-2.0 license](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
 [![Python 3.12](https://img.shields.io/badge/python-3.12-blue)](docs/INSTALL.md)
-[![v0.2.0 source prerelease](https://img.shields.io/badge/release-v0.2.0%20prerelease-orange)](https://github.com/jumshud-mehdiyev/duckbridge/releases)
+[![v0.3.0 prerelease candidate](https://img.shields.io/badge/release-v0.3.0%20candidate-orange)](https://github.com/jumshud-mehdiyev/duckbridge/releases)
 
 DuckBridge is a Python CLI for teams that need recurring analytics from PostgreSQL without running a separate warehouse for every workload. It extracts selected operational data into one native DuckDB file, applies versioned SQL and quality checks, and publishes a consistent set of analytical tables. Analysts can use the last successful publication when a batch fails.
+
+## Install on Linux amd64
+
+Use a prepared Linux host with glibc 2.28+, Python 3.12 with venv and ensurepip, and access to PyPI. Download the archive and checksum from the candidate workflow and verify the digest through a trusted channel. [Candidate builds](https://github.com/jumshud-mehdiyev/duckbridge/actions/workflows/package-installation.yml)
+
+```bash
+sha256sum -c duckbridge-0.3.0-linux-amd64.tar.gz.sha256
+tar -xzf duckbridge-0.3.0-linux-amd64.tar.gz
+cd duckbridge-0.3.0-linux-amd64
+bash install.sh --online
+```
+
+Accept the guided setup to connect to PostgreSQL, choose a source table and optionally run the first extraction and enable a reviewed timer. Basic extraction requires no Git, virtual environment setup or YAML editing.
+
+- **PostgreSQL DBAs** provision a scoped read-only login and TLS trust.
+- **Data engineers** review discovered mappings, run a full refresh and approve scheduling or incremental settings.
+- **Data analysts** validate the published tables and use a separately approved read-only access path.
+
+[Installation and recovery](docs/INSTALL_ARCHIVE.md) · [Independent acceptance test](docs/USER_ACCEPTANCE.md)
 
 ## Where it fits
 
@@ -34,10 +53,6 @@ flowchart LR
 
 [Architecture diagrams](docs/ARCHITECTURE.md) · [Strategy details](docs/STRATEGIES.md) · [Metadata and recovery](docs/METADATA.md) · [Governance](docs/GOVERNANCE.md) · [Security controls](docs/SECURITY.md)
 
-## Install on Linux amd64
-
-Download the application-only install candidate and its SHA-256 from a trusted source. Verify the digest before extracting the archive. A prepared host needs Python 3.12 with venv and ensurepip. The installer fetches hash-pinned wheels directly from PyPI, then can launch guided setup and offer a first extraction. Build a private offline bundle on a connected machine for air-gapped use. [Installation and troubleshooting](docs/INSTALL_ARCHIVE.md) · [Packaging workflow](https://github.com/jumshud-mehdiyev/duckbridge/actions/workflows/package-installation.yml)
-
 ## Synthetic quickstart
 
 Use a clean checkout, Bash, Python 3.12, and Docker with Compose v2. Docker is used for the synthetic source. Run these commands from the checkout root. The distribution is named `duckbridge-etl`. The Python import is `duckbridge`, and the CLI commands are `duckbridge` and `duckbridge-worker`. Build and install the wheel from the source checkout.
@@ -47,7 +62,7 @@ python3.12 -m venv .venv
 source .venv/bin/activate
 python -m pip install build==1.3.0
 python -m build --wheel
-python -m pip install ./dist/duckbridge_etl-0.2.0-py3-none-any.whl
+python -m pip install ./dist/duckbridge_etl-0.3.0-py3-none-any.whl
 python -m pip check
 
 source examples/synthetic/local-env.sh
@@ -89,4 +104,4 @@ The analytical chart measures **on-demand queries**. PostgreSQL used 32 MiB per 
 
 ## Release status
 
-DuckBridge **v0.2.0** is a source prerelease. The supported deployment scope is the tested synthetic profile. Signed native extraction, enforceable FDW lock release for arbitrary readers, and representative production capacity and recovery remain qualification gates. [Release status](docs/RELEASE_CANDIDATE.md) · [Changelog](CHANGELOG.md) · [Security reporting](SECURITY.md)
+DuckBridge **v0.3.0** is a prerelease candidate. The supported deployment scope is the tested synthetic profile. Signed native extraction, enforceable FDW lock release for arbitrary readers, and representative production capacity and recovery remain qualification gates. [Release status](docs/RELEASE_CANDIDATE.md) · [Changelog](CHANGELOG.md) · [Security reporting](SECURITY.md)

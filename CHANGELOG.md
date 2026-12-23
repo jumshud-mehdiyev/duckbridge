@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.3.0 prerelease candidate
+
+- Add an application-only Linux amd64 installer with a checksum, SBOM and hash-pinned upstream wheels.
+- Guide discovery, first extraction, source-verified incremental setup and optional scheduling.
+- Add dedicated-account setup and staged upgrade, rollback and uninstall. Public redistribution of the full offline wheelhouse remains gated.
+
+See the [release notes](docs/RELEASE_CANDIDATE.md) and [operator acceptance test](docs/USER_ACCEPTANCE.md).
+
 ## 0.2.0 source prerelease
 
 - Publish validated full-refresh tables by transactional rename, reusing their DuckDB blocks. Publication still commits data, checkpoints and receipts together.

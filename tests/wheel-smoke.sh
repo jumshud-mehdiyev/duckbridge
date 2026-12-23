@@ -22,7 +22,7 @@ from psycopg import pq
 
 assert Path(duckbridge.__file__).resolve().is_relative_to(Path("runtime").resolve())
 dist = distribution("duckbridge-etl")
-assert dist.version == "0.2.0"
+assert dist.version == "0.3.0"
 assert dist.metadata["License-Expression"] == "Apache-2.0"
 assert dist.metadata.get_all("License-File") == ["LICENSE"]
 assert any(str(path).endswith(".dist-info/licenses/LICENSE") for path in dist.files or ())
