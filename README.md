@@ -9,7 +9,7 @@ DuckBridge is a Python CLI for teams that need recurring analytics from PostgreS
 
 ## Install on Linux amd64
 
-Use a prepared Linux host with glibc 2.28+, Python 3.12 with venv and ensurepip, and access to PyPI. Download the archive and checksum from the candidate workflow and verify the digest through a trusted channel. [Candidate builds](https://github.com/jumshud-mehdiyev/duckbridge/actions/workflows/package-installation.yml)
+Use a prepared Linux host with glibc 2.28+, Python 3.12 with venv and ensurepip, and access to PyPI. Download the archive and checksum from the [v0.3.0 prerelease](https://github.com/jumshud-mehdiyev/duckbridge/releases/tag/v0.3.0) and verify the digest through a trusted channel.
 
 ```bash
 sha256sum -c duckbridge-0.3.0-linux-amd64.tar.gz.sha256

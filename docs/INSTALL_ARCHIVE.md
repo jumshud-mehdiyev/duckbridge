@@ -4,7 +4,7 @@ DuckBridge's standard profile runs from one local workspace and a read-only Post
 
 ## Download and install
 
-Download the application-only candidate from a successful [packaging workflow](https://github.com/jumshud-mehdiyev/duckbridge/actions/workflows/package-installation.yml) run or use a private offline archive prepared by a trusted operator. Obtain its SHA-256 over a trusted channel. Verify it **before extraction or script execution**.
+Download the application-only archive and checksum from the [v0.3.0 prerelease](https://github.com/jumshud-mehdiyev/duckbridge/releases/tag/v0.3.0) or use a private offline archive prepared by a trusted operator. Obtain its SHA-256 over a trusted channel. Verify it **before extraction or script execution**.
 
 ```bash
 sha256sum -c duckbridge-0.3.0-linux-amd64.tar.gz.sha256
